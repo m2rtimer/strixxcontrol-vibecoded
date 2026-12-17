@@ -573,7 +573,7 @@ class MainActivity : AppCompatActivity() {
 
         val ip = EditText(this)
         ip.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        ip.singleLine = true
+        ip.isSingleLine = true
         ip.setTextColor(COLOR_TEXT)
         ip.setHintTextColor(COLOR_HINT)
         ip.hint = "192.168.1.50"
