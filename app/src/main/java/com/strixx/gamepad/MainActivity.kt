@@ -1,6 +1,5 @@
 package com.strixx.gamepad
 
-import android.app.AlertDialog
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
@@ -9,6 +8,7 @@ import android.os.Bundle
 import android.text.InputType
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -18,54 +18,58 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.addCallback
+import androidx.activity.result.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
-import com.google.gson.reflect.TypeToken
+import java.io.File
 import java.util.Locale
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Главная и единственная Activity приложения.
+ * Главная (и единственная) Activity приложения.
  *
- * Вся разметка строится программно — классические View, без Jetpack Compose.
+ * UI строится программно, без XML-разметок.
  * Слои:
- *   GamepadCanvasView (весь экран) -> оверлей подключения -> кнопка Edit -> панель правки.
- *
- * Транспорт:
- *   127.0.0.1  -> TCP (USB через "adb reverse tcp:5555 tcp:5555", tcpNoDelay=true);
- *   остальные  -> UDP (Wi-Fi).
+ *   GamepadCanvasView -> оверлей подключения -> плавающая кнопка Edit + 👁 -> нижняя панель редактора.
  */
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
-
-        private const val PREF_NAME = "strixx_prefs"
-        private const val KEY_IP = "ip"
-        private const val KEY_PROFILES = "profiles"
-        private const val KEY_ACTIVE = "active_profile"
-        private const val KEY_GYRO_ENABLED = "gyro_enabled"
-        private const val KEY_GYRO_SENS = "gyro_sens"
-        private const val KEY_GYRO_ALPHA = "gyro_alpha"
-        private const val KEY_GYRO_HZ = "gyro_hz"
-        private const val KEY_INVERT_X = "invert_x"
-        private const val KEY_INVERT_Y = "invert_y"
-        private const val KEY_GYRO_GAMEPAD = "gyro_gamepad"
-
+        private const val PREFS = "strixx_prefs"
         private const val PORT = 5555
-        private const val BASE_PIXELS_PER_RADIAN = 1100f
+
+        private const val KEY_IP = "ip"
+        private const val KEY_ACTIVE_PROFILE = "active_profile"
+        private const val KEY_GYRO_ON = "gyro_on"
+        private const val KEY_GYRO_HZ = "gyro_hz"
+        private const val KEY_GYRO_SMOOTH = "gyro_smooth"
+        private const val KEY_GYRO_SENS = "gyro_sens"
+        private const val KEY_GYRO_INV_X = "gyro_inv_x"
+        private const val KEY_GYRO_INV_Y = "gyro_inv_y"
+        private const val KEY_GYRO_ADS = "gyro_ads"
+        private const val KEY_HAPTIC = "haptic"
+        private const val KEY_OVERLAY_ON = "overlay_on"
+        private const val KEY_OVERLAY_ALPHA = "overlay_alpha"
+        private const val KEY_OVERLAY_MODE = "overlay_mode"
+        private const val KEY_EDIT_X = "edit_x"
+        private const val KEY_EDIT_Y = "edit_y"
 
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -77,130 +81,184 @@ class MainActivity : AppCompatActivity() {
         private const val USB_HOST = "127.0.0.1"
     }
 
-    /** Пара «подпись в Spinner — значение команды протокола». */
-    private data class CommandChoice(val label: String, val value: String)
-
-    // ------------------------------------------------------------- поля ---
+    // ------------------------------------------------------------- поля --
 
     private lateinit var prefs: SharedPreferences
     private lateinit var gson: Gson
 
     private lateinit var root: FrameLayout
     private lateinit var canvasView: GamepadCanvasView
-    private lateinit var connectOverlay: FrameLayout
-    private lateinit var editButton: Button
-    private lateinit var editBar: LinearLayout
+    private lateinit var udpClient: UdpClient
+    private lateinit var gyroController: GyroController
 
-    private lateinit var ipEdit: EditText
+    private lateinit var overlay: FrameLayout
+    private lateinit var ipField: EditText
     private lateinit var profileSpinner: Spinner
-    private lateinit var gyroCheck: CheckBox
-    private lateinit var connectButton: Button
-    private lateinit var statusTextView: TextView
+    private lateinit var gyroSwitchView: Switch
 
-    private lateinit var udp: UdpClient
-    private lateinit var gyro: GyroController
+    private lateinit var editButton: Button
+    private lateinit var eyeButton: Button
+    private lateinit var bottomBar: HorizontalScrollView
+    private lateinit var gridToggleButton: Button
+
+    private val configDir: File by lazy {
+        File(filesDir, "configs").apply { mkdirs() }
+    }
 
     private val profiles: ArrayList<LayoutProfile> = ArrayList()
-    private var activeIndex: Int = 0
+    private var profileIndex: Int = 0
 
-    private var editMode: Boolean = false
     private var connected: Boolean = false
-    private var suppressSpinnerCallback: Boolean = false
+    private var editorHidden: Boolean = false
+    private var suppressSpinner: Boolean = false
 
-    private var gyroEnabledActive: Boolean = false
-    private var gyroSens: Float = 1.0f
-    private var gyroAlpha: Float = 0.35f
+    private var gyroOn: Boolean = false
     private var gyroHz: Int = 0
-    private var invertX: Boolean = false
-    private var invertY: Boolean = false
-    private var gyroGamepadMode: Boolean = false
+    private var gyroSmooth: Float = 0.35f
+    private var gyroSens: Float = 15f
+    private var gyroInvX: Boolean = false
+    private var gyroInvY: Boolean = false
+    private var gyroAds: Boolean = false
+    private var hapticEnabled: Boolean = true
+    private var overlayOn: Boolean = false
+    private var overlayAlpha: Float = 0.5f
+    private var overlayMode: String = "PC"
 
-    // ------------------------------------------------------------- lifecycle ---
+    private val commandItems: ArrayList<Pair<String, String>> = ArrayList()
+
+    // ---------------------------------------------------------- launchers --
+
+    private val exportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val json = gson.toJson(currentProfile())
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+            }
+            toast("Экспорт выполнен")
+        } catch (e: Exception) {
+            toast("Ошибка экспорта: ${e.message}")
+        }
+    }
+
+    private val importLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val text = contentResolver.openInputStream(uri)
+                ?.bufferedReader(Charsets.UTF_8)
+                ?.use { it.readText() }
+            if (text == null) {
+                toast("Не удалось прочитать файл")
+                return@registerForActivityResult
+            }
+            val loaded = gson.fromJson(text, LayoutProfile::class.java)
+            if (loaded == null) {
+                toast("Некорректный JSON профиля")
+                return@registerForActivityResult
+            }
+            loaded.normalize()
+            if (loaded.name.isBlank()) loaded.name = "Imported"
+            loaded.name = uniqueName(loaded.name)
+
+            profiles.add(loaded)
+            saveProfile(loaded)
+            profileIndex = profiles.size - 1
+            refreshProfileSpinner()
+            canvasView.profile = loaded
+            prefs.edit().putInt(KEY_ACTIVE_PROFILE, profileIndex).apply()
+            toast("Импортирован профиль: ${loaded.name}")
+        } catch (e: Exception) {
+            toast("Ошибка импорта: ${e.message}")
+        }
+    }
+
+    // ------------------------------------------------------------- lifecycle --
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+        applyImmersive()
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         gson = GsonBuilder().disableHtmlEscaping().create()
 
-        applyImmersiveFlags()
+        buildCommandItems()
         loadSettings()
         loadProfiles()
 
-        val initialHost = prefs.getString(KEY_IP, "")?.trim().orEmpty()
-        udp = UdpClient(
-            if (initialHost.isEmpty()) UdpClient.DEFAULT_HOST else initialHost,
-            PORT
-        )
-
-        gyro = GyroController(this) { packet -> sendPacket(packet) }
-        gyro.onSample = { x, y ->
-            if (canvasView.hasGyroIndicator()) {
-                canvasView.setGyroState(gyro.isRunning, x, y)
-            }
-        }
-        applyGyroSettings()
+        val initialHost = prefs.getString(KEY_IP, USB_HOST) ?: USB_HOST
+        udpClient = UdpClient(initialHost, PORT)
 
         root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
         setContentView(root)
 
         canvasView = GamepadCanvasView(this)
-        canvasView.onPacket = { packet -> sendPacket(packet) }
-        canvasView.onProfileChanged = { saveProfiles() }
-        canvasView.onSelectionChanged = { _ -> }
+        canvasView.udpClient = udpClient
+        canvasView.profile = currentProfile()
+        canvasView.hapticEnabled = hapticEnabled
+        canvasView.onAimStateChanged = { aiming ->
+            if (::gyroController.isInitialized) {
+                gyroController.isAimingActive = aiming
+            }
+        }
         root.addView(canvasView, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        gyroController = GyroController(this, udpClient)
+        applySettings()
 
         buildConnectOverlay()
         buildEditButton()
-        buildEditBar()
-
-        applyActiveProfileToCanvas()
+        buildEyeButton()
+        buildBottomBar()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (editMode) {
-                    setEditMode(false)
-                } else {
-                    finish()
+                if (editorHidden) {
+                    toggleEditorHidden()
+                    return
                 }
+                if (canvasView.isEditMode) {
+                    setEditMode(false)
+                    return
+                }
+                finish()
             }
         })
-        
-        Disclaimer.showIfNeeded(this)
-        
-        Log.d(TAG, "MainActivity создана, профилей: ${profiles.size}")
     }
 
     override fun onResume() {
         super.onResume()
-        applyImmersiveFlags()
-        if (connected) {
-            applyGyroSettings()
-            applyGyroRunState()
-        }
+        applyImmersive()
+        refreshGyro()
     }
 
     override fun onPause() {
-        gyro.stop()
-        canvasView.setGyroState(false, 0f, 0f)
+        if (::gyroController.isInitialized) {
+            gyroController.stop()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
-        gyro.release()
-        udp.close()
+        if (::gyroController.isInitialized) {
+            gyroController.release()
+        }
+        if (::udpClient.isInitialized) {
+            udpClient.close()
+        }
         super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyImmersiveFlags()
+        if (hasFocus) applyImmersive()
     }
 
-    // -------------------------------------------------------------- immersive ---
-
-    private fun applyImmersiveFlags() {
+    private fun applyImmersive() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
@@ -209,153 +267,153 @@ class MainActivity : AppCompatActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
-    // -------------------------------------------------------- отправка пакетов ---
-
-    /**
-     * Шлёт пакет в сеть. Приводит пакеты колесика к формату протокола:
-     * GamepadCanvasView для кнопки с командой "WHEEL:1" формирует "WHEEL:1:1"
-     * (нажатие) и "WHEEL:1:0" (отпускание). На сервер должно уйти только "WHEEL:1"
-     * и только по нажатию.
-     */
-    private fun sendPacket(raw: String) {
-        val packet = normalizePacket(raw)
-        if (packet.isEmpty()) return
-        udp.send(packet)
-    }
-
-    private fun normalizePacket(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return ""
-
-        if (trimmed.regionMatches(0, "WHEEL:", 0, 6, ignoreCase = true)) {
-            val parts = trimmed.split(":")
-            if (parts.size >= 3) {
-                val direction = parts[1].trim()
-                val pressed = parts[2].trim() == "1"
-                if (!pressed) return ""
-                return "WHEEL:$direction"
-            }
-            return trimmed
-        }
-
-        return trimmed
-    }
-
-    // ------------------------------------------------------------- настройки ---
+    // ------------------------------------------------------------ настройки --
 
     private fun loadSettings() {
-        gyroEnabledActive = prefs.getBoolean(KEY_GYRO_ENABLED, false)
-        gyroSens = prefs.getFloat(KEY_GYRO_SENS, 1.0f).coerceIn(0.2f, 4.0f)
-        gyroAlpha = prefs.getFloat(KEY_GYRO_ALPHA, 0.35f).coerceIn(0.10f, 1.0f)
+        gyroOn = prefs.getBoolean(KEY_GYRO_ON, false)
         gyroHz = prefs.getInt(KEY_GYRO_HZ, 0)
-        invertX = prefs.getBoolean(KEY_INVERT_X, false)
-        invertY = prefs.getBoolean(KEY_INVERT_Y, false)
-        gyroGamepadMode = prefs.getBoolean(KEY_GYRO_GAMEPAD, false)
+        gyroSmooth = prefs.getFloat(KEY_GYRO_SMOOTH, 0.35f).coerceIn(0.10f, 1.0f)
+        gyroSens = prefs.getFloat(KEY_GYRO_SENS, 15f).coerceIn(1f, 30f)
+        gyroInvX = prefs.getBoolean(KEY_GYRO_INV_X, false)
+        gyroInvY = prefs.getBoolean(KEY_GYRO_INV_Y, false)
+        gyroAds = prefs.getBoolean(KEY_GYRO_ADS, false)
+        hapticEnabled = prefs.getBoolean(KEY_HAPTIC, true)
+        overlayOn = prefs.getBoolean(KEY_OVERLAY_ON, false)
+        overlayAlpha = prefs.getFloat(KEY_OVERLAY_ALPHA, 0.5f).coerceIn(0.10f, 0.90f)
+        overlayMode = prefs.getString(KEY_OVERLAY_MODE, "PC") ?: "PC"
     }
 
     private fun saveSettings() {
         prefs.edit()
-            .putBoolean(KEY_GYRO_ENABLED, gyroEnabledActive)
-            .putFloat(KEY_GYRO_SENS, gyroSens)
-            .putFloat(KEY_GYRO_ALPHA, gyroAlpha)
+            .putBoolean(KEY_GYRO_ON, gyroOn)
             .putInt(KEY_GYRO_HZ, gyroHz)
-            .putBoolean(KEY_INVERT_X, invertX)
-            .putBoolean(KEY_INVERT_Y, invertY)
-            .putBoolean(KEY_GYRO_GAMEPAD, gyroGamepadMode)
+            .putFloat(KEY_GYRO_SMOOTH, gyroSmooth)
+            .putFloat(KEY_GYRO_SENS, gyroSens)
+            .putBoolean(KEY_GYRO_INV_X, gyroInvX)
+            .putBoolean(KEY_GYRO_INV_Y, gyroInvY)
+            .putBoolean(KEY_GYRO_ADS, gyroAds)
+            .putBoolean(KEY_HAPTIC, hapticEnabled)
+            .putBoolean(KEY_OVERLAY_ON, overlayOn)
+            .putFloat(KEY_OVERLAY_ALPHA, overlayAlpha)
+            .putString(KEY_OVERLAY_MODE, overlayMode)
             .apply()
     }
 
-    private fun applyGyroSettings() {
-        gyro.sensitivityX = gyroSens
-        gyro.sensitivityY = gyroSens
-        gyro.invertX = invertX
-        gyro.invertY = invertY
-        gyro.smoothingAlpha = gyroAlpha
-        gyro.mousePixelsPerRadian = BASE_PIXELS_PER_RADIAN * gyroSens
-        gyro.setSamplingHz(gyroHz)
-        gyro.mode = if (gyroGamepadMode) {
-            GyroController.Mode.GAMEPAD
-        } else {
-            GyroController.Mode.MOUSE
+    private fun applySettings() {
+        if (!::gyroController.isInitialized) return
+
+        gyroController.sensitivityX = gyroSens
+        gyroController.sensitivityY = gyroSens
+        gyroController.invertX = gyroInvX
+        gyroController.invertY = gyroInvY
+        gyroController.smoothingAlpha = gyroSmooth
+        gyroController.adsOnly = gyroAds
+        gyroController.setPollingRateHz(gyroHz)
+
+        if (::canvasView.isInitialized) {
+            canvasView.hapticEnabled = hapticEnabled
         }
     }
 
-    private fun applyGyroRunState() {
-        if (gyroEnabledActive && connected) {
-            if (!gyro.isAvailable) {
-                toast("Гироскоп недоступен на этом устройстве")
-                canvasView.setGyroState(false, 0f, 0f)
-                return
-            }
-            applyGyroSettings()
-            gyro.start()
-            canvasView.setGyroState(gyro.isRunning, gyro.outputX, gyro.outputY)
+    private fun refreshGyro() {
+        if (!::gyroController.isInitialized) return
+
+        if (!connected) {
+            gyroController.isEnabled = false
+            return
+        }
+
+        gyroController.isEnabled = gyroOn
+        if (gyroOn) {
+            gyroController.start()
         } else {
-            gyro.stop()
-            canvasView.setGyroState(false, 0f, 0f)
+            gyroController.stop()
         }
     }
 
-    // ------------------------------------------------------------- профили ---
+    // ------------------------------------------------------------- профили --
 
     private fun loadProfiles() {
         profiles.clear()
-        val json = prefs.getString(KEY_PROFILES, null)
-        if (!json.isNullOrBlank()) {
-            try {
-                val type = object : TypeToken<ArrayList<LayoutProfile?>>() {}.type
-                val loaded: List<LayoutProfile?>? = gson.fromJson(json, type)
-                if (loaded != null) {
-                    for (item in loaded) {
-                        val candidate: LayoutProfile? = item
-                        if (candidate == null) continue
-                        profiles.add(LayoutFactory.sanitize(candidate))
+        if (!configDir.exists()) configDir.mkdirs()
+
+        val files = configDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }
+        if (files != null) {
+            for (file in files.sortedBy { it.name }) {
+                try {
+                    val text = file.readText()
+                    val p = gson.fromJson(text, LayoutProfile::class.java)
+                    if (p != null) {
+                        p.normalize()
+                        profiles.add(p)
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Ошибка чтения ${file.name}: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Не удалось прочитать профили: ${e.message}")
             }
         }
 
         if (profiles.isEmpty()) {
-            profiles.add(LayoutFactory.shooterProfile())
-            profiles.add(LayoutFactory.xboxProfile())
+            val def = DefaultProfiles.createDefaultShooterProfile()
+            profiles.add(def)
+            saveProfile(def)
         }
 
-        activeIndex = prefs.getInt(KEY_ACTIVE, 0).coerceIn(0, profiles.size - 1)
+        profileIndex = prefs.getInt(KEY_ACTIVE_PROFILE, 0)
+            .coerceIn(0, profiles.size - 1)
     }
 
-    private fun saveProfiles() {
-        for (p in profiles) p.normalize()
-        prefs.edit()
-            .putString(KEY_PROFILES, gson.toJson(profiles))
-            .putInt(KEY_ACTIVE, activeIndex)
-            .apply()
+    private fun saveProfile(profile: LayoutProfile) {
+        if (!configDir.exists()) configDir.mkdirs()
+        val file = File(configDir, fileNameFor(profile.name))
+        file.writeText(gson.toJson(profile))
     }
 
-    private fun activeProfile(): LayoutProfile? {
-        if (profiles.isEmpty()) return null
-        activeIndex = activeIndex.coerceIn(0, profiles.size - 1)
-        return profiles[activeIndex]
+    private fun saveCurrentProfile() {
+        if (profiles.isEmpty()) return
+        saveProfile(currentProfile())
     }
 
-    private fun applyActiveProfileToCanvas() {
-        val profile = activeProfile() ?: return
-        profile.normalize()
-        canvasView.setProfile(profile)
-        canvasView.onPacket = { packet -> sendPacket(packet) }
-        canvasView.onProfileChanged = { saveProfiles() }
+    private fun currentProfile(): LayoutProfile {
+        if (profiles.isEmpty()) {
+            profiles.add(DefaultProfiles.createDefaultShooterProfile())
+        }
+        profileIndex = profileIndex.coerceIn(0, profiles.size - 1)
+        return profiles[profileIndex]
+    }
+
+    private fun fileNameFor(name: String): String {
+        val base = name.trim().lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9_\\-]+"), "_")
+            .trim('_')
+        val safe = if (base.isEmpty()) "profile" else base
+        return "$safe.json"
+    }
+
+    private fun uniqueName(desired: String): String {
+        val base = desired.trim().ifEmpty { "Profile" }
+        var candidate = base
+        var n = 2
+        while (profiles.any { it.name.equals(candidate, ignoreCase = true) }) {
+            candidate = "$base $n"
+            n++
+        }
+        return candidate
     }
 
     private fun refreshProfileSpinner() {
+        if (!::profileSpinner.isInitialized) return
+
         val names = ArrayList<String>()
         for (p in profiles) names.add(p.name)
 
-        suppressSpinnerCallback = true
+        suppressSpinner = true
         profileSpinner.adapter = darkAdapter(names)
-        profileSpinner.setSelection(activeIndex.coerceIn(0, profiles.size - 1), false)
-        suppressSpinnerCallback = false
+        profileSpinner.setSelection(profileIndex.coerceIn(0, profiles.size - 1), false)
+        profileSpinner.post { suppressSpinner = false }
+    }
 
+    private fun setupProfileSpinnerListener() {
         profileSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(
                 parent: AdapterView<*>?,
@@ -363,61 +421,96 @@ class MainActivity : AppCompatActivity() {
                 position: Int,
                 id: Long
             ) {
-                if (suppressSpinnerCallback) return
-                if (position !in profiles.indices) return
-                if (position == activeIndex) return
-
-                activeIndex = position
-                prefs.edit().putInt(KEY_ACTIVE, activeIndex).apply()
-                setEditMode(false)
-                applyActiveProfileToCanvas()
-                saveProfiles()
-                toast("Профиль: " + profiles[activeIndex].name)
+                if (suppressSpinner) return
+                if (position < 0 || position >= profiles.size) return
+                if (position == profileIndex) return
+                profileIndex = position
+                prefs.edit().putInt(KEY_ACTIVE_PROFILE, profileIndex).apply()
+                canvasView.profile = profiles[profileIndex]
+                sendLayoutToPc()
+                toast("Профиль: ${profiles[profileIndex].name}")
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) {
-                // Ничего не делаем.
+                // Не используется.
             }
         }
     }
 
-    // --------------------------------------------------- программная разметка ---
+    private fun createNewProfile() {
+        val name = uniqueName("Profile")
+        val p = DefaultProfiles.createDefaultShooterProfile()
+        p.name = name
+        profiles.add(p)
+        profileIndex = profiles.size - 1
+        saveProfile(p)
+        prefs.edit().putInt(KEY_ACTIVE_PROFILE, profileIndex).apply()
+        refreshProfileSpinner()
+        canvasView.profile = p
+        toast("Создан профиль: $name")
+    }
 
-    private fun dp(value: Float): Float = value * resources.displayMetrics.density
+    // ---------------------------------------------------- отправка на ПК --
+
+    private fun sendLayoutToPc() {
+        if (!connected) return
+        udpClient.send("LAYOUT:" + gson.toJson(currentProfile()))
+    }
+
+    private fun sendOverlaySettings() {
+        if (!connected) return
+        udpClient.send("OVERLAY:" + if (overlayOn) "ON" else "OFF")
+        udpClient.send("OVERLAY_ALPHA:" + String.format(Locale.US, "%.2f", overlayAlpha))
+        udpClient.send("OVERLAY_MODE:" + overlayMode)
+    }
+
+    // ---------------------------------------------------------- UI-хелперы --
+
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun panelBackground(): GradientDrawable {
         val bg = GradientDrawable()
-        bg.cornerRadius = dp(16f)
+        bg.cornerRadius = dp(16f).toFloat()
         bg.setColor(Color.argb(228, 12, 14, 18))
-        bg.setStroke(dp(1f).toInt(), Color.argb(80, 255, 255, 255))
+        bg.setStroke(dp(1f), Color.argb(80, 255, 255, 255))
         return bg
     }
 
     private fun fieldBackground(): GradientDrawable {
         val bg = GradientDrawable()
-        bg.cornerRadius = dp(8f)
+        bg.cornerRadius = dp(8f).toFloat()
         bg.setColor(Color.argb(255, 24, 28, 34))
-        bg.setStroke(dp(1f).toInt(), Color.argb(120, 255, 255, 255))
+        bg.setStroke(dp(1f), Color.argb(120, 255, 255, 255))
         return bg
     }
 
-    private fun styleButton(button: Button, filled: Boolean) {
+    private fun styleButton(button: Button, primary: Boolean) {
         button.isAllCaps = false
         button.textSize = 15f
         button.setTextColor(Color.WHITE)
-        button.minimumHeight = dp(48f).toInt()
+        button.minimumHeight = dp(40f)
         button.stateListAnimator = null
 
         val bg = GradientDrawable()
-        bg.cornerRadius = dp(10f)
-        if (filled) {
+        bg.cornerRadius = dp(10f).toFloat()
+        if (primary) {
             bg.setColor(COLOR_ACCENT)
         } else {
             bg.setColor(Color.argb(190, 32, 38, 46))
-            bg.setStroke(dp(1f).toInt(), Color.argb(110, 255, 255, 255))
+            bg.setStroke(dp(1f), Color.argb(110, 255, 255, 255))
         }
         button.background = bg
-        button.setPadding(dp(12f).toInt(), dp(10f).toInt(), dp(12f).toInt(), dp(10f).toInt())
+        button.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+    }
+
+    private fun smallButton(text: String): Button {
+        val b = Button(this)
+        b.text = text
+        styleButton(b, false)
+        b.textSize = 12f
+        b.minimumHeight = dp(36f)
+        b.setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+        return b
     }
 
     private fun dialogLabel(text: String): TextView {
@@ -425,8 +518,18 @@ class MainActivity : AppCompatActivity() {
         tv.text = text
         tv.setTextColor(COLOR_TEXT)
         tv.textSize = 14f
-        tv.setPadding(0, dp(10f).toInt(), 0, dp(4f).toInt())
+        tv.setPadding(0, dp(10f), 0, dp(4f))
         return tv
+    }
+
+    private fun editField(hintText: String): EditText {
+        val edit = EditText(this)
+        edit.setTextColor(COLOR_TEXT)
+        edit.setHintTextColor(COLOR_HINT)
+        edit.hint = hintText
+        edit.background = fieldBackground()
+        edit.setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+        return edit
     }
 
     private fun darkAdapter(items: List<String>): ArrayAdapter<String> {
@@ -436,12 +539,12 @@ class MainActivity : AppCompatActivity() {
             items
         ) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val view = super.getView(position, convertView, parent)
-                if (view is TextView) {
-                    view.setTextColor(COLOR_TEXT)
-                    view.textSize = 15f
+                val v = super.getView(position, convertView, parent)
+                if (v is TextView) {
+                    v.setTextColor(COLOR_TEXT)
+                    v.textSize = 15f
                 }
-                return view
+                return v
             }
 
             override fun getDropDownView(
@@ -449,29 +552,29 @@ class MainActivity : AppCompatActivity() {
                 convertView: View?,
                 parent: ViewGroup
             ): View {
-                val view = super.getDropDownView(position, convertView, parent)
-                if (view is TextView) {
-                    view.setTextColor(Color.BLACK)
-                    view.textSize = 15f
+                val v = super.getDropDownView(position, convertView, parent)
+                if (v is TextView) {
+                    v.setTextColor(Color.BLACK)
+                    v.textSize = 15f
                 }
-                return view
+                return v
             }
         }
     }
 
-    private fun buildSeekBlock(
+    private fun sliderBlock(
         title: String,
         min: Float,
         max: Float,
         initial: Float,
-        out: (Float) -> Unit
+        onChanged: (Float) -> Unit
     ): LinearLayout {
         val clamped = initial.coerceIn(min, max)
-        out(clamped)
+        onChanged(clamped)
 
         val row = LinearLayout(this)
         row.orientation = LinearLayout.VERTICAL
-        row.setPadding(0, dp(6f).toInt(), 0, 0)
+        row.setPadding(0, dp(6f), 0, 0)
 
         val label = TextView(this)
         label.setTextColor(COLOR_TEXT)
@@ -482,15 +585,15 @@ class MainActivity : AppCompatActivity() {
         val steps = 100
         val seek = SeekBar(this)
         seek.max = steps
-        val startProgress = (((clamped - min) / (max - min)) * steps).roundToInt()
+        seek.progress = (((clamped - min) / (max - min)) * steps)
+            .roundToInt()
             .coerceIn(0, steps)
-        seek.progress = startProgress
 
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val value = min + (max - min) * (progress.toFloat() / steps.toFloat())
+                val value = min + (max - min) * (progress.toFloat() / steps)
                 label.text = String.format(Locale.US, "%s: %.2f", title, value)
-                out(value)
+                onChanged(value)
             }
 
             override fun onStartTrackingTouch(seekBar: SeekBar?) {
@@ -506,247 +609,93 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
-    private fun buildCheckRow(text: String, checked: Boolean, out: (Boolean) -> Unit): CheckBox {
-        val box = CheckBox(this)
-        box.text = text
-        box.setTextColor(COLOR_TEXT)
-        box.textSize = 14f
-        box.isChecked = checked
-        out(checked)
-        box.setOnCheckedChangeListener { _, isChecked -> out(isChecked) }
-        return box
-    }
-
-    private fun createChoiceSpinner(
-        choices: List<CommandChoice>,
-        currentValue: String,
-        onPick: (String) -> Unit
-    ): Spinner {
-        val labels = ArrayList<String>()
-        val values = ArrayList<String>()
-        for (choice in choices) {
-            labels.add(choice.label)
-            values.add(choice.value)
-        }
-
-        val spinner = Spinner(this)
-        spinner.background = fieldBackground()
-        spinner.adapter = darkAdapter(labels)
-
-        var index = 0
-        for (i in values.indices) {
-            if (values[i] == currentValue) {
-                index = i
-                break
-            }
-        }
-        spinner.setSelection(index, false)
-
-        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long
-            ) {
-                if (position in values.indices) onPick(values[position])
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {
-                // Не используется.
-            }
-        }
-        return spinner
-    }
-
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
-    // ------------------------------------------- списки команд (полный ввод) ---
+    // -------------------------------------------------- список команд --
 
-    /**
-     * Полный список привязываемых команд:
-     *  - Мышь: ЛКМ/ПКМ/колесико/боковые/колесико вверх/вниз;
-     *  - Клавиатура: A-Z, 0-9, управляющие, стрелки, знаки препинания;
-     *  - F-клавиши F1-F12;
-     *  - Numpad 0-9, Add/Sub/Mul/Div/Enter/Dot;
-     *  - Xbox: A/B/X/Y, LB/RB, LT/RT, LS/RS, Start/Back.
-     */
-    private fun buildCommandChoices(): ArrayList<CommandChoice> {
-        val items = ArrayList<CommandChoice>()
+    private fun buildCommandItems() {
+        if (commandItems.isNotEmpty()) return
 
-        // --- Мышь ---
-        items.add(CommandChoice("Мышь: ЛКМ", "KEY:LMB"))
-        items.add(CommandChoice("Мышь: ПКМ", "KEY:RMB"))
-        items.add(CommandChoice("Мышь: Нажатие колесика", "KEY:MMB"))
-        items.add(CommandChoice("Мышь: Боковая 1", "KEY:MB4"))
-        items.add(CommandChoice("Мышь: Боковая 2", "KEY:MB5"))
-        items.add(CommandChoice("Мышь: Колесико вверх", "WHEEL:1"))
-        items.add(CommandChoice("Мышь: Колесико вниз", "WHEEL:-1"))
+        commandItems.add("Мышь: ЛКМ" to "KEY:LMB")
+        commandItems.add("Мышь: ПКМ" to "KEY:RMB")
+        commandItems.add("Мышь: СКМ" to "KEY:MMB")
+        commandItems.add("Мышь: Боковая 1" to "KEY:MB4")
+        commandItems.add("Мышь: Боковая 2" to "KEY:MB5")
+        commandItems.add("Мышь: Колесо вверх" to "WHEEL:1")
+        commandItems.add("Мышь: Колесо вниз" to "WHEEL:-1")
 
-        // --- Клавиши: буквы A-Z ---
         for (ch in 'A'..'Z') {
-            items.add(CommandChoice("Клавиша: $ch", "KEY:$ch"))
+            commandItems.add("Клавиша: $ch" to "KEY:$ch")
         }
 
-        // --- Клавиши: цифры верхнего ряда 0-9 ---
         for (d in '0'..'9') {
-            items.add(CommandChoice("Клавиша: $d", "KEY:$d"))
+            commandItems.add("Клавиша: $d" to "KEY:$d")
         }
 
-        // --- Клавиши: управляющие и модификаторы ---
-        val controlKeys = listOf(
-            Pair("SPACE", "Пробел"),
-            Pair("ENTER", "Enter"),
-            Pair("TAB", "Tab"),
-            Pair("ESC", "Esc"),
-            Pair("BACKSPACE", "Backspace"),
-            Pair("CAPSLOCK", "Caps Lock"),
-            Pair("LSHIFT", "Left Shift"),
-            Pair("RSHIFT", "Right Shift"),
-            Pair("LCTRL", "Left Ctrl"),
-            Pair("RCTRL", "Right Ctrl"),
-            Pair("LALT", "Left Alt"),
-            Pair("RALT", "Right Alt"),
-            Pair("LWIN", "Left Win"),
-            Pair("INSERT", "Insert"),
-            Pair("DELETE", "Delete"),
-            Pair("HOME", "Home"),
-            Pair("END", "End"),
-            Pair("PAGEUP", "Page Up"),
-            Pair("PAGEDOWN", "Page Down"),
-            Pair("PRINTSCREEN", "Print Screen"),
-            Pair("PAUSE", "Pause"),
-            Pair("NUMLOCK", "Num Lock"),
-            Pair("SCROLLLOCK", "Scroll Lock")
-        )
-        for ((code, human) in controlKeys) {
-            items.add(CommandChoice("Клавиша: $human", "KEY:$code"))
-        }
-
-        // --- Клавиши: стрелки ---
-        items.add(CommandChoice("Стрелка: Вверх", "KEY:UP"))
-        items.add(CommandChoice("Стрелка: Вниз", "KEY:DOWN"))
-        items.add(CommandChoice("Стрелка: Влево", "KEY:LEFT"))
-        items.add(CommandChoice("Стрелка: Вправо", "KEY:RIGHT"))
-
-        // --- Клавиши: знаки препинания ---
-        val punctuation = listOf(
-            Pair("GRAVE", "Тильда / Ё (`)"),
-            Pair("MINUS", "Минус (-)"),
-            Pair("EQUALS", "Равно (=)"),
-            Pair("LBRACKET", "Скобка ["),
-            Pair("RBRACKET", "Скобка ]"),
-            Pair("BACKSLASH", "Обратный слэш (\\)"),
-            Pair("SEMICOLON", "Точка с запятой (;)"),
-            Pair("APOSTROPHE", "Кавычка (')"),
-            Pair("COMMA", "Запятая (,)"),
-            Pair("PERIOD", "Точка (.)"),
-            Pair("SLASH", "Слэш (/)")
-        )
-        for ((code, human) in punctuation) {
-            items.add(CommandChoice("Клавиша: $human", "KEY:$code"))
-        }
-
-        // --- F-клавиши ---
         for (i in 1..12) {
-            items.add(CommandChoice("F-клавиши: F$i", "KEY:F$i"))
+            commandItems.add("F-клавиша: F$i" to "KEY:F$i")
         }
 
-        // --- Numpad ---
+        commandItems.add("Стрелка: Вверх" to "KEY:UP")
+        commandItems.add("Стрелка: Вниз" to "KEY:DOWN")
+        commandItems.add("Стрелка: Влево" to "KEY:LEFT")
+        commandItems.add("Стрелка: Вправо" to "KEY:RIGHT")
+
+        commandItems.add("Клавиша: SPACE" to "KEY:SPACE")
+        commandItems.add("Клавиша: ENTER" to "KEY:ENTER")
+        commandItems.add("Клавиша: TAB" to "KEY:TAB")
+        commandItems.add("Клавиша: ESC" to "KEY:ESC")
+        commandItems.add("Клавиша: BACKSPACE" to "KEY:BACKSPACE")
+        commandItems.add("Клавиша: LSHIFT" to "KEY:LSHIFT")
+        commandItems.add("Клавиша: LCTRL" to "KEY:LCTRL")
+        commandItems.add("Клавиша: LALT" to "KEY:LALT")
+        commandItems.add("Клавиша: INSERT" to "KEY:INSERT")
+        commandItems.add("Клавиша: DELETE" to "KEY:DELETE")
+        commandItems.add("Клавиша: HOME" to "KEY:HOME")
+        commandItems.add("Клавиша: END" to "KEY:END")
+        commandItems.add("Клавиша: PAGEUP" to "KEY:PAGEUP")
+        commandItems.add("Клавиша: PAGEDOWN" to "KEY:PAGEDOWN")
+
         for (i in 0..9) {
-            items.add(CommandChoice("Numpad: Num$i", "KEY:NUM$i"))
+            commandItems.add("Numpad: Num$i" to "KEY:NUM$i")
         }
-        items.add(CommandChoice("Numpad: Add (+)", "KEY:NUM_ADD"))
-        items.add(CommandChoice("Numpad: Sub (-)", "KEY:NUM_SUB"))
-        items.add(CommandChoice("Numpad: Mul (*)", "KEY:NUM_MUL"))
-        items.add(CommandChoice("Numpad: Div (/)", "KEY:NUM_DIV"))
-        items.add(CommandChoice("Numpad: Enter", "KEY:NUM_ENTER"))
-        items.add(CommandChoice("Numpad: Dot (.)", "KEY:NUM_DOT"))
+        commandItems.add("Numpad: Add" to "KEY:NUM_ADD")
+        commandItems.add("Numpad: Sub" to "KEY:NUM_SUB")
+        commandItems.add("Numpad: Mul" to "KEY:NUM_MUL")
+        commandItems.add("Numpad: Div" to "KEY:NUM_DIV")
+        commandItems.add("Numpad: Enter" to "KEY:NUM_ENTER")
+        commandItems.add("Numpad: Dot" to "KEY:NUM_DOT")
 
-        // --- Xbox ---
-        items.add(CommandChoice("Xbox: A", "XBTN:A"))
-        items.add(CommandChoice("Xbox: B", "XBTN:B"))
-        items.add(CommandChoice("Xbox: X", "XBTN:X"))
-        items.add(CommandChoice("Xbox: Y", "XBTN:Y"))
-        items.add(CommandChoice("Xbox: LB", "XBTN:LB"))
-        items.add(CommandChoice("Xbox: RB", "XBTN:RB"))
-        items.add(CommandChoice("Xbox: LT", "XBTN:LT"))
-        items.add(CommandChoice("Xbox: RT", "XBTN:RT"))
-        items.add(CommandChoice("Xbox: LS", "XBTN:LS"))
-        items.add(CommandChoice("Xbox: RS", "XBTN:RS"))
-        items.add(CommandChoice("Xbox: Start", "XBTN:START"))
-        items.add(CommandChoice("Xbox: Back", "XBTN:BACK"))
+        commandItems.add("Xbox: A" to "XBTN:A")
+        commandItems.add("Xbox: B" to "XBTN:B")
+        commandItems.add("Xbox: X" to "XBTN:X")
+        commandItems.add("Xbox: Y" to "XBTN:Y")
+        commandItems.add("Xbox: LB" to "XBTN:LB")
+        commandItems.add("Xbox: RB" to "XBTN:RB")
+        commandItems.add("Xbox: LT" to "XBTN:LT")
+        commandItems.add("Xbox: RT" to "XBTN:RT")
+        commandItems.add("Xbox: LS" to "XBTN:LS")
+        commandItems.add("Xbox: RS" to "XBTN:RS")
+        commandItems.add("Xbox: START" to "XBTN:START")
+        commandItems.add("Xbox: BACK" to "XBTN:BACK")
 
-        return items
+        commandItems.add("Стик: WASD" to "WASD")
+        commandItems.add("Стик: Xbox LX" to "XBOX_LX")
+        commandItems.add("Стик: Xbox RX" to "XBOX_RX")
     }
 
-    private fun commandChoicesFor(current: String): ArrayList<CommandChoice> {
-        val list = ArrayList<CommandChoice>()
-        list.add(CommandChoice("— Не назначено —", ""))
-        list.addAll(buildCommandChoices())
-
-        val trimmed = current.trim()
-        if (trimmed.isNotEmpty()) {
-            var exists = false
-            for (item in list) {
-                if (item.value == trimmed) {
-                    exists = true
-                    break
-                }
-            }
-            if (!exists) {
-                list.add(CommandChoice("$trimmed (текущая команда)", trimmed))
-            }
-        }
-        return list
-    }
-
-    private fun triggerChoicesFor(current: String): ArrayList<CommandChoice> {
-        val list = ArrayList<CommandChoice>()
-        list.add(CommandChoice("Xbox RT (аналоговый триггер)", "XAXIS:RT"))
-        list.add(CommandChoice("Xbox LT (аналоговый триггер)", "XAXIS:LT"))
-        list.add(CommandChoice("Xbox RB (бампер)", "XBTN:RB"))
-        list.add(CommandChoice("Xbox LB (бампер)", "XBTN:LB"))
-        list.add(CommandChoice("Xbox RT (как кнопка)", "XBTN:RT"))
-        list.add(CommandChoice("Xbox LT (как кнопка)", "XBTN:LT"))
-
-        val trimmed = current.trim()
-        if (trimmed.isNotEmpty()) {
-            var exists = false
-            for (item in list) {
-                if (item.value == trimmed) {
-                    exists = true
-                    break
-                }
-            }
-            if (!exists) {
-                list.add(CommandChoice("$trimmed (текущая команда)", trimmed))
-            }
-        }
-        return list
-    }
-
-    private fun stickChoices(): ArrayList<CommandChoice> {
-        val list = ArrayList<CommandChoice>()
-        list.add(CommandChoice("WASD (KEY:W/A/S/D)", "WASD"))
-        list.add(CommandChoice("Стрелки (KEY:UP/LEFT/DOWN/RIGHT)", "ARROWS"))
-        list.add(CommandChoice("Xbox левый стик (XAXIS:LX/LY)", "LXLY"))
-        list.add(CommandChoice("Xbox правый стик (XAXIS:RX/RY)", "RXRY"))
-        return list
-    }
-
-    // -------------------------------------------------- оверлей подключения ---
+    // ----------------------------------------------- оверлей подключения --
 
     private fun buildConnectOverlay() {
-        val overlay = FrameLayout(this)
-        overlay.setBackgroundColor(Color.argb(175, 0, 0, 0))
+        val ov = FrameLayout(this)
+        ov.setBackgroundColor(Color.argb(200, 0, 0, 0))
 
         val panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
         panel.background = panelBackground()
-        panel.setPadding(dp(18f).toInt(), dp(14f).toInt(), dp(18f).toInt(), dp(14f).toInt())
+        panel.setPadding(dp(18f), dp(14f), dp(18f), dp(14f))
 
         val title = TextView(this)
         title.text = "STRIXX GAMEPAD"
@@ -757,44 +706,47 @@ class MainActivity : AppCompatActivity() {
         panel.addView(title)
 
         val subtitle = TextView(this)
-        subtitle.text = "UDP 5555 (Wi-Fi) / TCP 5555 (USB, adb reverse)"
+        subtitle.text = "UDP 5555 / TCP 5555 (USB, adb reverse)"
         subtitle.setTextColor(COLOR_HINT)
         subtitle.textSize = 12f
         subtitle.gravity = Gravity.CENTER
-        subtitle.setPadding(0, dp(2f).toInt(), 0, dp(8f).toInt())
+        subtitle.setPadding(0, dp(2f), 0, dp(8f))
         panel.addView(subtitle)
 
         panel.addView(dialogLabel("IP-адрес ПК"))
 
-        val ipRow = LinearLayout(this)
-        ipRow.orientation = LinearLayout.HORIZONTAL
-
-               val ip = EditText(this)
+        val ip = EditText(this)
         ip.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        ip.setSingleLine(true)
+        ip.isSingleLine = true
         ip.setTextColor(COLOR_TEXT)
         ip.setHintTextColor(COLOR_HINT)
         ip.hint = "192.168.1.50"
         ip.background = fieldBackground()
-        ip.setPadding(dp(10f).toInt(), dp(9f).toInt(), dp(10f).toInt(), dp(9f).toInt())
-        ip.setText(prefs.getString(KEY_IP, ""))
-        ipRow.addView(ip, LinearLayout.LayoutParams(0, WRAP, 1f))
-        ipEdit = ip
+        ip.setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
+        ip.setText(prefs.getString(KEY_IP, USB_HOST) ?: USB_HOST)
+        panel.addView(ip)
+        ipField = ip
 
-        val usbButton = Button(this)
-        usbButton.text = "USB (127.0.0.1)"
-        styleButton(usbButton, filled = false)
-        usbButton.textSize = 12f
-        usbButton.setPadding(dp(10f).toInt(), dp(8f).toInt(), dp(10f).toInt(), dp(8f).toInt())
-        usbButton.setOnClickListener {
-            ipEdit.setText(USB_HOST)
-            ipEdit.setSelection(ipEdit.text.length)
-            statusTextView.text = "USB: TCP 127.0.0.1:5555 (adb reverse tcp:5555 tcp:5555)"
+        val ipRow = LinearLayout(this)
+        ipRow.orientation = LinearLayout.HORIZONTAL
+
+        val usbBtn = smallButton("USB (127.0.0.1)")
+        usbBtn.setOnClickListener {
+            ipField.setText(USB_HOST)
+            ipField.setSelection(ipField.text.length)
             toast("USB-адрес установлен: $USB_HOST")
         }
-        val usbParams = LinearLayout.LayoutParams(WRAP, WRAP)
-        usbParams.setMargins(dp(8f).toInt(), 0, 0, 0)
-        ipRow.addView(usbButton, usbParams)
+
+        val findBtn = smallButton("Поиск ПК")
+        findBtn.setOnClickListener { startDiscovery() }
+
+        val lpUsb = LinearLayout.LayoutParams(0, WRAP, 1f)
+        lpUsb.setMargins(0, dp(8f), dp(4f), 0)
+        ipRow.addView(usbBtn, lpUsb)
+
+        val lpFind = LinearLayout.LayoutParams(0, WRAP, 1f)
+        lpFind.setMargins(dp(4f), dp(8f), 0, 0)
+        ipRow.addView(findBtn, lpFind)
 
         panel.addView(ipRow)
 
@@ -805,454 +757,476 @@ class MainActivity : AppCompatActivity() {
         panel.addView(spinner)
         profileSpinner = spinner
 
-        val gyroBox = CheckBox(this)
-        gyroBox.text = "Включить гироскоп (обзор поворотом устройства)"
-        gyroBox.setTextColor(COLOR_TEXT)
-        gyroBox.textSize = 14f
-        gyroBox.isChecked = gyroEnabledActive
-        gyroBox.setPadding(0, dp(10f).toInt(), 0, dp(4f).toInt())
-        gyroBox.setOnCheckedChangeListener { _, checked ->
-            gyroEnabledActive = checked
-            prefs.edit().putBoolean(KEY_GYRO_ENABLED, checked).apply()
-            applyGyroRunState()
+        val profRow = LinearLayout(this)
+        profRow.orientation = LinearLayout.HORIZONTAL
+
+        val newBtn = smallButton("Новый")
+        val exportBtn = smallButton("Экспорт .json")
+        val importBtn = smallButton("Импорт .json")
+
+        newBtn.setOnClickListener { createNewProfile() }
+        exportBtn.setOnClickListener { exportLauncher.launch("strixx_profile.json") }
+        importBtn.setOnClickListener { importLauncher.launch(arrayOf("application/json")) }
+
+        val lpNew = LinearLayout.LayoutParams(0, WRAP, 1f)
+        lpNew.setMargins(0, dp(6f), dp(3f), 0)
+        profRow.addView(newBtn, lpNew)
+
+        val lpExp = LinearLayout.LayoutParams(0, WRAP, 1f)
+        lpExp.setMargins(dp(3f), dp(6f), dp(3f), 0)
+        profRow.addView(exportBtn, lpExp)
+
+        val lpImp = LinearLayout.LayoutParams(0, WRAP, 1f)
+        lpImp.setMargins(dp(3f), dp(6f), 0, 0)
+        profRow.addView(importBtn, lpImp)
+
+        panel.addView(profRow)
+
+        val gyroSwitch = Switch(this)
+        gyroSwitch.text = "Включить гироскоп"
+        gyroSwitch.setTextColor(COLOR_TEXT)
+        gyroSwitch.textSize = 14f
+        gyroSwitch.isChecked = gyroOn
+        gyroSwitch.setPadding(0, dp(10f), 0, dp(2f))
+        gyroSwitch.setOnCheckedChangeListener { _, checked ->
+            gyroOn = checked
+            prefs.edit().putBoolean(KEY_GYRO_ON, checked).apply()
+            refreshGyro()
         }
-        panel.addView(gyroBox)
-        gyroCheck = gyroBox
+        panel.addView(gyroSwitch)
+        gyroSwitchView = gyroSwitch
 
         val connect = Button(this)
         connect.text = "Connect"
-        styleButton(connect, filled = true)
+        styleButton(connect, true)
         connect.textSize = 18f
-        connect.minimumHeight = dp(56f).toInt()
+        connect.minimumHeight = dp(56f)
         connect.setOnClickListener { doConnect() }
         panel.addView(
             connect,
-            LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(12f).toInt() }
+            LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(12f) }
         )
-        connectButton = connect
 
         val status = TextView(this)
         status.setTextColor(COLOR_HINT)
         status.textSize = 12f
         status.gravity = Gravity.CENTER
         status.text = "Введите IP-адрес ПК и нажмите Connect"
-        panel.addView(
-            status,
-            LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8f).toInt() }
-        )
-        statusTextView = status
+        status.setPadding(0, dp(8f), 0, 0)
+        panel.addView(status)
 
         val scroll = ScrollView(this)
         scroll.isFillViewport = true
         scroll.addView(panel)
 
-        val lp = FrameLayout.LayoutParams(dp(420f).toInt(), MATCH)
+        val lp = FrameLayout.LayoutParams(dp(480f), MATCH)
         lp.gravity = Gravity.CENTER
-        lp.setMargins(0, dp(10f).toInt(), 0, dp(10f).toInt())
-        overlay.addView(scroll, lp)
+        lp.setMargins(0, dp(10f), 0, dp(10f))
+        ov.addView(scroll, lp)
 
-        root.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH))
-        connectOverlay = overlay
+        root.addView(ov, FrameLayout.LayoutParams(MATCH, MATCH))
+        overlay = ov
 
         refreshProfileSpinner()
+        setupProfileSpinnerListener()
     }
 
-    // ------------------------------------------------------------ кнопка Edit ---
+    private fun startDiscovery() {
+        toast("Поиск ПК в сети...")
+        Thread {
+            val found: String? = try {
+                udpClient.discoverServer(2000L)
+            } catch (e: Exception) {
+                null
+            }
+            runOnUiThread {
+                if (found == null) {
+                    toast("ПК не найден")
+                } else {
+                    ipField.setText(found)
+                    ipField.setSelection(ipField.text.length)
+                    toast("Найден ПК: $found")
+                }
+            }
+        }.start()
+    }
 
-    private fun buildEditButton() {
-        val button = Button(this)
-        button.text = "Edit"
-        styleButton(button, filled = false)
-        button.visibility = View.GONE
-        button.setOnClickListener { setEditMode(!editMode) }
-        button.setOnLongClickListener {
-            setEditMode(false)
-            editButton.visibility = View.GONE
-            connectOverlay.visibility = View.VISIBLE
-            refreshProfileSpinner()
-            true
+    private fun doConnect() {
+        val host = ipField.text.toString().trim()
+        if (host.isEmpty()) {
+            toast("Введите IP-адрес ПК")
+            return
         }
 
-        val lp = FrameLayout.LayoutParams(WRAP, WRAP)
-        lp.gravity = Gravity.TOP or Gravity.END
-        lp.setMargins(0, dp(10f).toInt(), dp(10f).toInt(), 0)
-        root.addView(button, lp)
-        editButton = button
+        prefs.edit().putString(KEY_IP, host).apply()
+        udpClient.setTarget(host, PORT)
+        connected = true
+
+        saveSettings()
+        applySettings()
+
+        overlay.visibility = View.GONE
+        editButton.visibility = View.VISIBLE
+        eyeButton.visibility = View.VISIBLE
+
+        sendLayoutToPc()
+        sendOverlaySettings()
+        refreshGyro()
+
+        toast("Подключено: $host:$PORT")
     }
 
-    // ------------------------------------------------------------- панель правки ---
+    // ------------------------------------------- плавающие Edit и 👁 --
 
-    private fun buildEditBar() {
-        val bar = LinearLayout(this)
-        bar.orientation = LinearLayout.HORIZONTAL
-        bar.setBackgroundColor(Color.argb(220, 10, 12, 16))
-        bar.setPadding(dp(8f).toInt(), dp(8f).toInt(), dp(8f).toInt(), dp(8f).toInt())
-        bar.visibility = View.GONE
+    private fun buildEditButton() {
+        val btn = Button(this)
+        btn.text = "Edit"
+        styleButton(btn, false)
+        btn.textSize = 14f
+        btn.visibility = View.GONE
+        btn.setOnClickListener { toggleEditMode() }
 
-        val addBtn = Button(this)
-        addBtn.text = "Add"
-        styleButton(addBtn, filled = false)
+        val lp = FrameLayout.LayoutParams(WRAP, WRAP)
+        lp.gravity = Gravity.TOP or Gravity.START
+        root.addView(btn, lp)
+        editButton = btn
+
+        root.post {
+            val maxX = (root.width - btn.width).coerceAtLeast(0)
+            val maxY = (root.height - btn.height).coerceAtLeast(0)
+            val sx = prefs.getInt(KEY_EDIT_X, -1)
+            val sy = prefs.getInt(KEY_EDIT_Y, -1)
+            val x = if (sx >= 0) sx.coerceIn(0, maxX) else maxX
+            val y = if (sy >= 0) sy.coerceIn(0, maxY) else dp(16f)
+            btn.x = x.toFloat()
+            btn.y = y.toFloat()
+        }
+
+        btn.setOnTouchListener(object : View.OnTouchListener {
+            private var downRawX = 0f
+            private var downRawY = 0f
+            private var startX = 0f
+            private var startY = 0f
+            private var moved = false
+
+            override fun onTouch(v: View?, event: MotionEvent): Boolean {
+                if (v == null) return false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        startX = v.x
+                        startY = v.y
+                        moved = false
+                        return true
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - downRawX
+                        val dy = event.rawY - downRawY
+                        if (!moved && hypot(dx, dy) > 10f) {
+                            moved = true
+                        }
+                        if (moved) {
+                            val maxX = (root.width - v.width).coerceAtLeast(0).toFloat()
+                            val maxY = (root.height - v.height).coerceAtLeast(0).toFloat()
+                            v.x = (startX + dx).coerceIn(0f, maxX)
+                            v.y = (startY + dy).coerceIn(0f, maxY)
+                        }
+                        return true
+                    }
+
+                    MotionEvent.ACTION_UP -> {
+                        if (!moved) {
+                            v.performClick()
+                        } else {
+                            prefs.edit()
+                                .putInt(KEY_EDIT_X, v.x.toInt())
+                                .putInt(KEY_EDIT_Y, v.y.toInt())
+                                .apply()
+                        }
+                        return true
+                    }
+
+                    MotionEvent.ACTION_CANCEL -> {
+                        return true
+                    }
+
+                    else -> return false
+                }
+            }
+        })
+    }
+
+    private fun buildEyeButton() {
+        val btn = Button(this)
+        btn.text = "👁"
+        btn.textSize = 16f
+        btn.isAllCaps = false
+        btn.setBackgroundColor(Color.TRANSPARENT)
+        btn.setTextColor(Color.WHITE)
+        btn.alpha = 0.55f
+        btn.visibility = View.GONE
+        btn.setOnClickListener { toggleEditorHidden() }
+
+        val lp = FrameLayout.LayoutParams(dp(48f), dp(48f))
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.setMargins(dp(8f), dp(8f), 0, 0)
+        root.addView(btn, lp)
+        eyeButton = btn
+    }
+
+    private fun toggleEditorHidden() {
+        editorHidden = !editorHidden
+        if (editorHidden) {
+            editButton.visibility = View.GONE
+            bottomBar.visibility = View.GONE
+            if (canvasView.isEditMode) {
+                canvasView.isEditMode = false
+                editButton.text = "Edit"
+                sendLayoutToPc()
+            }
+        } else {
+            editButton.visibility = View.VISIBLE
+            if (canvasView.isEditMode) {
+                bottomBar.visibility = View.VISIBLE
+            } else {
+                bottomBar.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun toggleEditMode() {
+        setEditMode(!canvasView.isEditMode)
+    }
+
+    private fun setEditMode(on: Boolean) {
+        if (canvasView.isEditMode == on) return
+
+        canvasView.isEditMode = on
+        if (on) {
+            editButton.text = "Done"
+            bottomBar.visibility = View.VISIBLE
+        } else {
+            editButton.text = "Edit"
+            bottomBar.visibility = View.GONE
+            canvasView.selectedElement = null
+            saveCurrentProfile()
+            sendLayoutToPc()
+        }
+    }
+
+    // -------------------------------------------- нижняя панель редактора --
+
+    private fun buildBottomBar() {
+        val contents = LinearLayout(this)
+        contents.orientation = LinearLayout.HORIZONTAL
+        contents.setBackgroundColor(Color.argb(220, 10, 12, 16))
+        contents.setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+
+        val addBtn = smallButton("Add")
         addBtn.setOnClickListener { showAddDialog() }
 
-        val editBtn = Button(this)
-        editBtn.text = "Edit"
-        styleButton(editBtn, filled = false)
+        val editBtn = smallButton("Edit")
         editBtn.setOnClickListener { showEditDialog() }
 
-        val delBtn = Button(this)
-        delBtn.text = "Delete"
-        styleButton(delBtn, filled = false)
+        val copyBtn = smallButton("Copy")
+        copyBtn.setOnClickListener {
+            val copyEl = canvasView.duplicateSelected()
+            if (copyEl == null) {
+                toast("Сначала выделите элемент")
+            } else {
+                saveCurrentProfile()
+                toast("Создана копия")
+            }
+        }
+
+        val gridBtn = smallButton("Grid: ON")
+        gridBtn.setOnClickListener {
+            canvasView.snapToGrid = !canvasView.snapToGrid
+            updateGridButtonText()
+        }
+        gridToggleButton = gridBtn
+
+        val delBtn = smallButton("Delete")
         delBtn.setOnClickListener {
             if (canvasView.deleteSelected()) {
-                saveProfiles()
+                saveCurrentProfile()
                 toast("Элемент удалён")
             } else {
                 toast("Сначала выделите элемент")
             }
         }
 
-        val setBtn = Button(this)
-        setBtn.text = "Settings"
-        styleButton(setBtn, filled = false)
-        setBtn.setOnClickListener { showSettingsDialog() }
+        val settingsBtn = smallButton("Settings")
+        settingsBtn.setOnClickListener { showSettingsDialog() }
 
-        val btnParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-        val margin = dp(4f).toInt()
-        btnParams.setMargins(margin, 0, margin, 0)
+        val margin = dp(3f)
+        val lp = LinearLayout.LayoutParams(WRAP, WRAP)
+        lp.setMargins(margin, 0, margin, 0)
 
-        bar.addView(addBtn, btnParams)
-        bar.addView(editBtn, LinearLayout.LayoutParams(btnParams))
-        bar.addView(delBtn, LinearLayout.LayoutParams(btnParams))
-        bar.addView(setBtn, LinearLayout.LayoutParams(btnParams))
-
-        val lp = FrameLayout.LayoutParams(MATCH, WRAP)
-        lp.gravity = Gravity.BOTTOM
-        root.addView(bar, lp)
-        editBar = bar
-    }
-
-    private fun setEditMode(on: Boolean) {
-        if (editMode == on) return
-        editMode = on
-        canvasView.isEditMode = on
-        editButton.text = if (on) "Done" else "Edit"
-        editBar.visibility = if (on) View.VISIBLE else View.GONE
-        if (!on) {
-            saveProfiles()
-        }
-    }
-
-    // ----------------------------------------------------------- подключение ---
-
-    private fun doConnect() {
-        val ip = ipEdit.text.toString().trim()
-        if (ip.isEmpty()) {
-            statusTextView.text = "Укажите IP-адрес ПК"
-            toast("Укажите IP-адрес ПК")
-            return
+        val all = listOf(addBtn, editBtn, copyBtn, gridBtn, delBtn, settingsBtn)
+        for (b in all) {
+            contents.addView(b, lp)
         }
 
-        prefs.edit().putString(KEY_IP, ip).apply()
-        udp.setTarget(ip, PORT)
+        val scroll = HorizontalScrollView(this)
+        scroll.setHorizontalScrollBarEnabled(false)
+        scroll.addView(contents, ViewGroup.LayoutParams(WRAP, WRAP))
 
-        saveSettings()
-        saveProfiles()
+        val lpBar = FrameLayout.LayoutParams(MATCH, WRAP)
+        lpBar.gravity = Gravity.BOTTOM
+        root.addView(scroll, lpBar)
 
-        connected = true
-        applyGyroSettings()
-        applyActiveProfileToCanvas()
-        applyGyroRunState()
-
-        connectOverlay.visibility = View.GONE
-        editButton.visibility = View.VISIBLE
-        setEditMode(false)
-
-        val transportName = if (UdpClient.isLocalHost(ip)) "TCP/USB" else "UDP/Wi-Fi"
-        toast("Подключение к " + ip + ":" + PORT + " (" + transportName + ")")
+        bottomBar = scroll
+        bottomBar.visibility = View.GONE
     }
 
-    // ------------------------------------------------------------- диалоги ---
+    private fun updateGridButtonText() {
+        if (!::gridToggleButton.isInitialized) return
+        gridToggleButton.text = if (canvasView.snapToGrid) "Grid: ON" else "Grid: OFF"
+    }
+
+    // ------------------------------------------------------------- диалоги --
 
     private fun showAddDialog() {
-        if (canvasView.profile == null) {
-            toast("Сначала подключитесь к ПК")
-            return
-        }
-
-        val items = arrayOf(
+        val types = arrayOf(
             "Кнопка",
-            "Стик (WASD / оси Xbox)",
-            "Тачпад (обзор)",
-            "Триггер / бампер"
+            "Стик",
+            "Тачпад",
+            "Триггер",
+            "Индикатор гироскопа"
         )
 
         AlertDialog.Builder(this)
             .setTitle("Добавить элемент")
-            .setItems(items) { _, which ->
-                val element: ControlElement = when (which) {
-                    0 -> ControlElement(
-                        type = ControlType.BUTTON,
-                        label = "LMB",
-                        xPercent = 50f,
-                        yPercent = 50f,
-                        radiusPercent = 8f,
-                        alpha = 0.40f,
-                        command = "KEY:LMB"
+            .setItems(types) { _, which ->
+                val added: ControlElement = when (which) {
+                    0 -> canvasView.addElement(
+                        ControlType.BUTTON,
+                        ButtonShape.CIRCLE,
+                        "KEY:SPACE",
+                        "BTN",
+                        0.5f,
+                        0.5f
                     )
-                    1 -> ControlElement(
-                        type = ControlType.STICK,
-                        label = "WASD",
-                        xPercent = 22f,
-                        yPercent = 62f,
-                        radiusPercent = 13f,
-                        alpha = 0.32f,
-                        stickMode = StickMode.KEYBOARD,
-                        upCommand = "KEY:W",
-                        downCommand = "KEY:S",
-                        leftCommand = "KEY:A",
-                        rightCommand = "KEY:D"
+                    1 -> canvasView.addElement(
+                        ControlType.STICK,
+                        ButtonShape.CIRCLE,
+                        "WASD",
+                        "STICK",
+                        0.20f,
+                        0.60f
                     )
-                    2 -> ControlElement(
-                        type = ControlType.TAPZONE,
-                        label = "LOOK",
-                        xPercent = 50f,
-                        yPercent = 50f,
-                        radiusPercent = 14f,
-                        alpha = 0.12f,
-                        tapSensitivity = 1.0f
+                    2 -> canvasView.addElement(
+                        ControlType.TOUCHPAD,
+                        ButtonShape.SQUARE,
+                        "TOUCHPAD",
+                        "TOUCH",
+                        0.40f,
+                        0.40f
                     )
-                    else -> ControlElement(
-                        type = ControlType.TRIGGER,
-                        label = "RT",
-                        xPercent = 88f,
-                        yPercent = 15f,
-                        radiusPercent = 6f,
-                        alpha = 0.42f,
-                        axisCommand = "RT"
+                    3 -> canvasView.addElement(
+                        ControlType.TRIGGER,
+                        ButtonShape.CIRCLE,
+                        "KEY:LMB",
+                        "TRG",
+                        0.80f,
+                        0.30f
+                    )
+                    else -> canvasView.addElement(
+                        ControlType.GYRO_INDICATOR,
+                        ButtonShape.CIRCLE,
+                        "GYRO",
+                        "GYRO",
+                        0.08f,
+                        0.10f
                     )
                 }
 
-                val count = canvasView.profile?.elements?.size ?: 0
-                val offset = (count % 5) * 4f
-                element.xPercent = (element.xPercent + offset).coerceIn(6f, 94f)
-                element.yPercent = (element.yPercent + offset).coerceIn(6f, 94f)
-
-                val added = canvasView.addElement(element)
-                canvasView.selectElement(added.id)
-                setEditMode(true)
-                saveProfiles()
-                toast("Добавлен элемент: " + added.displayLabel())
+                saveCurrentProfile()
+                toast("Добавлен: ${added.displayLabel()}")
             }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
     private fun showEditDialog() {
-        val element = canvasView.selectedElement
-        if (element == null) {
-            toast("Сначала выделите элемент на экране")
+        val el = canvasView.selectedElement
+        if (el == null) {
+            toast("Сначала выделите элемент")
             return
         }
 
         val scroll = ScrollView(this)
         val content = LinearLayout(this)
         content.orientation = LinearLayout.VERTICAL
-        content.setPadding(dp(18f).toInt(), dp(10f).toInt(), dp(18f).toInt(), dp(10f).toInt())
+        content.setPadding(dp(18f), dp(10f), dp(18f), dp(10f))
         scroll.addView(content)
 
-        content.addView(dialogLabel("Подпись элемента"))
-        val labelEdit = EditText(this)
-        labelEdit.setText(element.label)
-        labelEdit.setTextColor(COLOR_TEXT)
-        labelEdit.setHintTextColor(COLOR_HINT)
-        labelEdit.hint = "Например: LMB"
-        labelEdit.background = fieldBackground()
-        labelEdit.setPadding(dp(10f).toInt(), dp(8f).toInt(), dp(10f).toInt(), dp(8f).toInt())
+        content.addView(dialogLabel("Форма"))
+
+        val shapeSpinner = Spinner(this)
+        shapeSpinner.background = fieldBackground()
+        shapeSpinner.adapter = darkAdapter(listOf("Круг", "Квадрат"))
+        shapeSpinner.setSelection(if (el.shape == ButtonShape.CIRCLE) 0 else 1)
+        content.addView(shapeSpinner)
+
+        var newWidth = el.widthPct
+        content.addView(
+            sliderBlock("Ширина", 0.02f, 0.80f, el.widthPct) { newWidth = it }
+        )
+
+        var newHeight = el.heightPct
+        content.addView(
+            sliderBlock("Высота", 0.02f, 0.80f, el.heightPct) { newHeight = it }
+        )
+
+        var newAlpha = el.alpha
+        content.addView(
+            sliderBlock("Прозрачность", 0.05f, 1.0f, el.alpha) { newAlpha = it }
+        )
+
+        content.addView(dialogLabel("Подпись"))
+        val labelEdit = editField("Например: LMB")
+        labelEdit.setText(el.label)
         content.addView(labelEdit)
 
-        var newRadius = element.radiusPercent
-        content.addView(
-            buildSeekBlock("Размер (радиус, %)", 2f, 40f, element.radiusPercent) { v ->
-                newRadius = v
-            }
-        )
+        val toggleSwitch = Switch(this)
+        toggleSwitch.text = "Режим переключателя (Toggle)"
+        toggleSwitch.setTextColor(COLOR_TEXT)
+        toggleSwitch.textSize = 14f
+        toggleSwitch.isChecked = el.isToggle
+        content.addView(toggleSwitch)
 
-        var newAlpha = element.alpha
-        content.addView(
-            buildSeekBlock("Прозрачность", 0.10f, 1.00f, element.alpha) { v ->
-                newAlpha = v
-            }
-        )
+        content.addView(dialogLabel("Команда / макрос"))
+        val commandEdit = editField("KEY:SPACE или KEY:SPACE;DELAY:30;KEY:LCTRL")
+        commandEdit.setText(el.command)
+        content.addView(commandEdit)
 
-        var pickedCommand = element.command
-        var pickedTrigger = if (element.axisCommand.isNotBlank()) {
-            "XAXIS:" + element.axisCommand
-        } else {
-            element.command
+        content.addView(dialogLabel("Выбрать из списка"))
+        val cmdSpinner = Spinner(this)
+        cmdSpinner.background = fieldBackground()
+
+        val labels = ArrayList<String>()
+        val values = ArrayList<String>()
+        labels.add("— выбрать из списка —")
+        values.add("")
+        for (item in commandItems) {
+            labels.add(item.first)
+            values.add(item.second)
         }
-        var pickedStick = detectStickPreset(element)
-
-        when (element.type) {
-            ControlType.BUTTON -> {
-                content.addView(dialogLabel("Привязанная команда"))
-                content.addView(
-                    createChoiceSpinner(
-                        commandChoicesFor(element.command),
-                        element.command
-                    ) { value ->
-                        pickedCommand = value
-                    }
-                )
-            }
-
-            ControlType.TRIGGER -> {
-                content.addView(dialogLabel("Триггер / бампер"))
-                content.addView(
-                    createChoiceSpinner(
-                        triggerChoicesFor(pickedTrigger),
-                        pickedTrigger
-                    ) { value ->
-                        pickedTrigger = value
-                    }
-                )
-            }
-
-            ControlType.STICK -> {
-                content.addView(dialogLabel("Режим стика"))
-                content.addView(
-                    createChoiceSpinner(
-                        stickChoices(),
-                        detectStickPreset(element)
-                    ) { value ->
-                        pickedStick = value
-                    }
-                )
-            }
-
-            ControlType.TAPZONE -> {
-                content.addView(
-                    dialogLabel("Тачпад отправляет MOUSE:<dx>:<dy>. Скорость задаётся в Settings.")
-                )
-            }
-
-            ControlType.GYRO_INDICATOR -> {
-                content.addView(
-                    dialogLabel("Индикатор гироскопа. Отображает состояние и вектор наклона.")
-                )
-            }
-        }
-
-        AlertDialog.Builder(this)
-            .setTitle("Настройка элемента")
-            .setView(scroll)
-            .setPositiveButton("Сохранить") { _, _ ->
-                element.label = labelEdit.text.toString().trim()
-                element.radiusPercent = newRadius
-                element.alpha = newAlpha
-
-                when (element.type) {
-                    ControlType.BUTTON -> {
-                        element.command = pickedCommand
-                    }
-
-                    ControlType.TRIGGER -> {
-                        if (pickedTrigger.startsWith("XAXIS:")) {
-                            element.axisCommand = pickedTrigger
-                                .substringAfter("XAXIS:")
-                                .trim()
-                            element.command = ""
-                        } else {
-                            element.axisCommand = ""
-                            element.command = pickedTrigger
-                        }
-                    }
-
-                    ControlType.STICK -> {
-                        applyStickPreset(element, pickedStick)
-                    }
-
-                    ControlType.TAPZONE -> {
-                        // Команда не требуется.
-                    }
-
-                    ControlType.GYRO_INDICATOR -> {
-                        // Команда не требуется.
-                    }
-                }
-
-                element.normalize()
-                canvasView.invalidate()
-                saveProfiles()
-                toast("Элемент обновлён")
-            }
-            .setNegativeButton("Отмена", null)
-            .show()
-    }
-
-    private fun showSettingsDialog() {
-        val profile = activeProfile()
-        if (profile == null) {
-            toast("Профиль не загружен")
-            return
-        }
-
-        val scroll = ScrollView(this)
-        val content = LinearLayout(this)
-        content.orientation = LinearLayout.VERTICAL
-        content.setPadding(dp(18f).toInt(), dp(10f).toInt(), dp(18f).toInt(), dp(10f).toInt())
-        scroll.addView(content)
-
-        content.addView(dialogLabel("Скорость тачпада (обзор)"))
-        var newTouch = profile.touchSensitivity
-        content.addView(
-            buildSeekBlock("Тачпад", 0.20f, 4.00f, profile.touchSensitivity) { v ->
-                newTouch = v
-            }
-        )
-
-        content.addView(dialogLabel("Чувствительность гироскопа"))
-        var newSens = gyroSens
-        content.addView(
-            buildSeekBlock("Гироскоп", 0.20f, 4.00f, gyroSens) { v ->
-                newSens = v
-            }
-        )
-
-        content.addView(dialogLabel("Плавность гироскопа (EMA alpha: 0.1 — плавно, 1.0 — резко)"))
-        var newAlpha = gyroAlpha
-        content.addView(
-            buildSeekBlock("Плавность", 0.10f, 1.00f, gyroAlpha) { v ->
-                newAlpha = v
-            }
-        )
-
-        content.addView(dialogLabel("Частота опроса гироскопа"))
-
-        val hzLabels = arrayOf("60 Гц", "120 Гц", "200 Гц", "Макс / GAME")
-        val hzValues = intArrayOf(60, 120, 200, 0)
-
-        var newHz = gyroHz
-        val hzSpinner = Spinner(this)
-        hzSpinner.background = fieldBackground()
-        hzSpinner.adapter = darkAdapter(hzLabels.toList())
-
-        var hzIndex = hzValues.size - 1
-        for (i in hzValues.indices) {
-            if (hzValues[i] == gyroHz) {
-                hzIndex = i
-                break
-            }
-        }
-        hzSpinner.setSelection(hzIndex, false)
-        hzSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        cmdSpinner.adapter = darkAdapter(labels)
+        cmdSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(
                 parent: AdapterView<*>?,
                 view: View?,
                 position: Int,
                 id: Long
             ) {
-                if (position in hzValues.indices) {
-                    newHz = hzValues[position]
+                if (position in values.indices) {
+                    val v = values[position]
+                    if (v.isNotEmpty()) commandEdit.setText(v)
                 }
             }
 
@@ -1260,104 +1234,162 @@ class MainActivity : AppCompatActivity() {
                 // Не используется.
             }
         }
-        content.addView(hzSpinner)
+        content.addView(cmdSpinner)
 
-        var newInvertX = invertX
-        content.addView(
-            buildCheckRow("Инверсия оси X гироскопа", invertX) { v ->
-                newInvertX = v
-            }
-        )
+        content.addView(dialogLabel("Свайп-команды (необязательно)"))
 
-        var newInvertY = invertY
-        content.addView(
-            buildCheckRow("Инверсия оси Y гироскопа", invertY) { v ->
-                newInvertY = v
-            }
-        )
+        val swipeUp = editField("Свайп вверх: KEY:...")
+        swipeUp.setText(el.swipeUpCmd)
+        content.addView(swipeUp)
 
-        var newGamepad = gyroGamepadMode
-        content.addView(
-            buildCheckRow(
-                "Гироскоп как правый стик Xbox (XAXIS:RX / XAXIS:RY)",
-                gyroGamepadMode
-            ) { v ->
-                newGamepad = v
-            }
-        )
+        val swipeDown = editField("Свайп вниз: KEY:...")
+        swipeDown.setText(el.swipeDownCmd)
+        content.addView(swipeDown)
+
+        val swipeLeft = editField("Свайп влево: KEY:...")
+        swipeLeft.setText(el.swipeLeftCmd)
+        content.addView(swipeLeft)
+
+        val swipeRight = editField("Свайп вправо: KEY:...")
+        swipeRight.setText(el.swipeRightCmd)
+        content.addView(swipeRight)
 
         AlertDialog.Builder(this)
-            .setTitle("Настройки")
+            .setTitle("Настройка элемента")
             .setView(scroll)
             .setPositiveButton("Сохранить") { _, _ ->
-                profile.touchSensitivity = newTouch
-                profile.normalize()
+                el.shape = if (shapeSpinner.selectedItemPosition == 0) {
+                    ButtonShape.CIRCLE
+                } else {
+                    ButtonShape.SQUARE
+                }
+                el.widthPct = newWidth
+                el.heightPct = newHeight
+                el.alpha = newAlpha
+                el.label = labelEdit.text.toString().trim()
+                el.isToggle = toggleSwitch.isChecked
+                el.command = commandEdit.text.toString().trim()
+                el.swipeUpCmd = swipeUp.text.toString().trim()
+                el.swipeDownCmd = swipeDown.text.toString().trim()
+                el.swipeLeftCmd = swipeLeft.text.toString().trim()
+                el.swipeRightCmd = swipeRight.text.toString().trim()
+                el.normalize()
 
-                gyroSens = newSens
-                gyroAlpha = newAlpha
-                gyroHz = newHz
-                invertX = newInvertX
-                invertY = newInvertY
-                gyroGamepadMode = newGamepad
-
-                applyGyroSettings()
-                saveSettings()
-                saveProfiles()
-                applyGyroRunState()
-
-                toast("Настройки сохранены")
+                canvasView.invalidate()
+                saveCurrentProfile()
+                toast("Элемент обновлён")
             }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
-    // --------------------------------------------------------- пресеты стика ---
+    private fun showSettingsDialog() {
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(18f), dp(10f), dp(18f), dp(10f))
+        scroll.addView(content)
 
-    private fun detectStickPreset(element: ControlElement): String {
-        if (element.stickMode == StickMode.AXIS) {
-            val x = element.axisXName.uppercase(Locale.US)
-            val y = element.axisYName.uppercase(Locale.US)
-            if (x == "RX" || y == "RY") return "RXRY"
-            return "LXLY"
-        }
-        val up = element.upCommand.uppercase(Locale.US)
-        if (up.endsWith("UP")) return "ARROWS"
-        return "WASD"
-    }
+        content.addView(dialogLabel("Частота опроса гироскопа"))
 
-    private fun applyStickPreset(element: ControlElement, preset: String) {
-        when (preset) {
-            "WASD" -> {
-                element.stickMode = StickMode.KEYBOARD
-                element.upCommand = "KEY:W"
-                element.downCommand = "KEY:S"
-                element.leftCommand = "KEY:A"
-                element.rightCommand = "KEY:D"
-                element.axisXName = ""
-                element.axisYName = ""
-            }
+        val hzLabels = arrayOf("60 Гц", "120 Гц", "200 Гц", "Макс / GAME")
+        val hzValues = intArrayOf(60, 120, 200, 0)
 
-            "ARROWS" -> {
-                element.stickMode = StickMode.KEYBOARD
-                element.upCommand = "KEY:UP"
-                element.downCommand = "KEY:DOWN"
-                element.leftCommand = "KEY:LEFT"
-                element.rightCommand = "KEY:RIGHT"
-                element.axisXName = ""
-                element.axisYName = ""
-            }
-
-            "LXLY" -> {
-                element.stickMode = StickMode.AXIS
-                element.axisXName = "LX"
-                element.axisYName = "LY"
-            }
-
-            "RXRY" -> {
-                element.stickMode = StickMode.AXIS
-                element.axisXName = "RX"
-                element.axisYName = "RY"
+        val hzSpinner = Spinner(this)
+        hzSpinner.background = fieldBackground()
+        hzSpinner.adapter = darkAdapter(hzLabels.toList())
+        var hzIndex = hzValues.size - 1
+        for (i in hzValues.indices) {
+            if (hzValues[i] == gyroHz) {
+                hzIndex = i
+                break
             }
         }
+        hzSpinner.setSelection(hzIndex)
+        content.addView(hzSpinner)
+
+        var newSmooth = gyroSmooth
+        content.addView(
+            sliderBlock(
+                "Плавность EMA (0.1 — плавно, 1.0 — резко)",
+                0.10f,
+                1.0f,
+                gyroSmooth
+            ) { newSmooth = it }
+        )
+
+        var newSens = gyroSens
+        content.addView(
+            sliderBlock("Чувствительность X/Y", 1f, 30f, gyroSens) { newSens = it }
+        )
+
+        val invXCheck = CheckBox(this)
+        invXCheck.text = "Инверсия X"
+        invXCheck.setTextColor(COLOR_TEXT)
+        invXCheck.isChecked = gyroInvX
+        content.addView(invXCheck)
+
+        val invYCheck = CheckBox(this)
+        invYCheck.text = "Инверсия Y"
+        invYCheck.setTextColor(COLOR_TEXT)
+        invYCheck.isChecked = gyroInvY
+        content.addView(invYCheck)
+
+        val adsSwitch = Switch(this)
+        adsSwitch.text = "Гироскоп только при прицеливании (ADS)"
+        adsSwitch.setTextColor(COLOR_TEXT)
+        adsSwitch.isChecked = gyroAds
+        content.addView(adsSwitch)
+
+        val hapticSwitch = Switch(this)
+        hapticSwitch.text = "Виброотклик"
+        hapticSwitch.setTextColor(COLOR_TEXT)
+        hapticSwitch.isChecked = hapticEnabled
+        content.addView(hapticSwitch)
+
+        content.addView(dialogLabel("Оверлей на ПК"))
+
+        val overlaySwitch = Switch(this)
+        overlaySwitch.text = "Оверлей на ПК"
+        overlaySwitch.setTextColor(COLOR_TEXT)
+        overlaySwitch.isChecked = overlayOn
+        content.addView(overlaySwitch)
+
+        var newAlpha = overlayAlpha
+        content.addView(
+            sliderBlock("Прозрачность оверлея", 0.10f, 0.90f, overlayAlpha) {
+                newAlpha = it
+            }
+        )
+
+        val modeSpinner = Spinner(this)
+        modeSpinner.background = fieldBackground()
+        modeSpinner.adapter = darkAdapter(listOf("Под экран ПК", "Под экран телефона"))
+        modeSpinner.setSelection(if (overlayMode == "PHONE") 1 else 0)
+        content.addView(modeSpinner)
+
+        AlertDialog.Builder(this)
+            .setTitle("Настройки")
+            .setView(scroll)
+            .setPositiveButton("Сохранить") { _, _ ->
+                gyroHz = hzValues[hzSpinner.selectedItemPosition.coerceIn(0, hzValues.size - 1)]
+                gyroSmooth = newSmooth
+                gyroSens = newSens
+                gyroInvX = invXCheck.isChecked
+                gyroInvY = invYCheck.isChecked
+                gyroAds = adsSwitch.isChecked
+                hapticEnabled = hapticSwitch.isChecked
+                overlayOn = overlaySwitch.isChecked
+                overlayAlpha = newAlpha
+                overlayMode = if (modeSpinner.selectedItemPosition == 1) "PHONE" else "PC"
+
+                applySettings()
+                saveSettings()
+                refreshGyro()
+                sendOverlaySettings()
+                toast("Настройки сохранены")
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 }
