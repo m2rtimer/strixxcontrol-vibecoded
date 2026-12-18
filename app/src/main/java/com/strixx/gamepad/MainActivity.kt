@@ -166,7 +166,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
-
+        
+        Disclaimer.showIfNeeded(this)
+        
         Log.d(TAG, "MainActivity создана, профилей: ${profiles.size}")
     }
 
