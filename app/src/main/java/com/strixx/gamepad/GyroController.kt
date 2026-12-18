@@ -16,19 +16,22 @@ import kotlin.math.sign
  *
  * Два режима ([Mode]):
  *  - MOUSE   : интегрирует угловую скорость по времени и отправляет относительный сдвиг
- *              "MOUSE:<dx>:<dy>" (с накоплением дробной части, чтобы не терять мелкие движения);
+ *              "MOUSE:<dx>:<dy>" (с накопителем дробных остатков, чтобы не терять мелкие
+ *              движения и не «залипать» прицелу);
  *  - GAMEPAD : отправляет "XAXIS:RX:<float>" и "XAXIS:RY:<float>" (правый стик Xbox).
  *
  * Обработка сигнала:
  *  1) калибровка нуля (bias) по N сэмплам в покое — [startCalibration];
- *  2) low-pass фильтр (коэффициент [smoothing], 0.01..1.0 — меньше = сильнее сглаживание);
+ *  2) экспоненциальное сглаживание EMA: smooth = alpha * raw + (1 - alpha) * smooth,
+ *     коэффициент плавности [smoothingAlpha] (0.10 .. 1.00) задаётся ползунком в настройках;
  *  3) deadzone с ремасштабированием ([deadZone] в рад/с) — убирает дрожание, не съедая диапазон;
  *  4) чувствительность по осям ([sensitivityX], [sensitivityY]) и инверсия ([invertX], [invertY]);
- *  5) опциональная перестановка осей ([swapAxes]) — для тех, кому удобнее "yaw -> X".
+ *  5) опциональная перестановка осей ([swapAxes]);
+ *  6) частота опроса [setSamplingHz] (60/120/200 Гц или 0 = SENSOR_DELAY_GAME):
+ *     период в микросекундах = 1_000_000 / hz.
  *
- * Потокобезопасность: [start], [stop], сеттеры можно вызывать с UI-потока;
- * [onSensorChanged] вызывается системой в основном потоке (listener зарегистрирован без Handler),
- * поэтому гонок с UI нет. Счётчики/состояние помечены @Volatile для чтения из UI.
+ * Потокобезопасность: [start], [stop], [setSamplingHz] вызываются с UI-потока;
+ * [onSensorChanged] система вызывает в том же (основном) потоке, гонок нет.
  */
 class GyroController(
     context: Context,
@@ -46,6 +49,16 @@ class GyroController(
         private const val MAX_DT: Float = 0.100f
         private const val DEFAULT_CALIBRATION_SAMPLES: Int = 60
         private const val MAX_ACCUMULATOR: Float = 4000f
+
+        const val HZ_DEFAULT: Int = 0
+        const val HZ_MIN: Int = 20
+        const val HZ_MAX: Int = 1000
+
+        fun periodMicrosFor(hz: Int): Int {
+            if (hz <= 0) return SensorManager.SENSOR_DELAY_GAME
+            val clamped = hz.coerceIn(HZ_MIN, HZ_MAX)
+            return 1_000_000 / clamped
+        }
     }
 
     private val appContext: Context = context.applicationContext
@@ -93,10 +106,22 @@ class GyroController(
             field = value.coerceIn(0f, 0.99f)
         }
 
-    /** Коэффициент low-pass фильтра (0.01 — максимальное сглаживание, 1.0 — выключен). */
-    var smoothing: Float = 0.35f
+    /**
+     * Коэффициент EMA-фильтра (плавность):
+     *   smooth = alpha * raw + (1 - alpha) * smooth
+     * 1.0 — без сглаживания (максимальная отзывчивость),
+     * 0.1 — сильное сглаживание (максимальная плавность).
+     */
+    var smoothingAlpha: Float = 0.35f
         set(value) {
-            field = value.coerceIn(0.01f, 1f)
+            field = value.coerceIn(0.10f, 1.0f)
+        }
+
+    /** Псевдоним для обратной совместимости (то же, что [smoothingAlpha]). */
+    var smoothing: Float
+        get() = smoothingAlpha
+        set(value) {
+            smoothingAlpha = value
         }
 
     /** Пикселей на радиан для режима MOUSE. */
@@ -123,11 +148,41 @@ class GyroController(
             field = value.coerceIn(0.001f, 0.5f)
         }
 
-    /** Частота опроса: SensorManager.SENSOR_DELAY_FASTEST / _GAME / _UI. */
+    /** Запасной вариант частоты: SensorManager.SENSOR_DELAY_FASTEST / _GAME / _UI. */
     var sensorDelay: Int = SensorManager.SENSOR_DELAY_GAME
 
     /** Необязательный колбэк для отрисовки индикаторов в UI. */
     var onSample: ((Float, Float) -> Unit)? = null
+
+    // --------------------------------------------------------- частота опроса --
+
+    @Volatile
+    private var samplingHz: Int = HZ_DEFAULT
+
+    val samplingRateHz: Int
+        get() = samplingHz
+
+    /** Период регистрации сенсора в микросекундах: 1_000_000 / hz (0 => SENSOR_DELAY_GAME). */
+    val samplingPeriodUs: Int
+        get() = periodMicrosFor(samplingHz)
+
+    /**
+     * Устанавливает частоту опроса гироскопа в Гц.
+     * 0 — использовать SENSOR_DELAY_GAME (максимально частая доставка).
+     * Если слушатель уже запущен — регистрация пересоздаётся.
+     */
+    fun setSamplingHz(hz: Int) {
+        val clamped = if (hz <= 0) HZ_DEFAULT else hz.coerceIn(HZ_MIN, HZ_MAX)
+        if (clamped == samplingHz) return
+
+        val wasRunning = running
+        if (wasRunning) stop()
+        samplingHz = clamped
+        if (wasRunning) start()
+
+        Log.d(TAG, "Частота опроса гироскопа: " + clamped + " Гц, период " +
+            samplingPeriodUs + " мкс")
+    }
 
     // --------------------------------------------------------------- state ---
 
@@ -151,8 +206,11 @@ class GyroController(
 
     private var filteredX: Float = 0f
     private var filteredY: Float = 0f
-    private var accumulatorX: Float = 0f
-    private var accumulatorY: Float = 0f
+
+    /** Накопители дробных остатков пикселя между кадрами (режим MOUSE). */
+    private var remainderX: Float = 0f
+    private var remainderY: Float = 0f
+
     private var lastTimestampNs: Long = 0L
     private var lastSentRX: Float = Float.NaN
     private var lastSentRY: Float = Float.NaN
@@ -189,11 +247,13 @@ class GyroController(
         }
 
         resetFilterState()
-        val registered = manager.registerListener(this, sensor, sensorDelay)
+        val registered = manager.registerListener(this, sensor, samplingPeriodUs)
         running = registered
 
         if (!registered) {
             Log.w(TAG, "registerListener вернул false")
+        } else {
+            Log.d(TAG, "Гироскоп запущен, период " + samplingPeriodUs + " мкс")
         }
         return registered
     }
@@ -265,7 +325,7 @@ class GyroController(
         onSample = null
     }
 
-    // ---------------------------------------------------------- SensorEventListener --
+    // ------------------------------------------------------ SensorEventListener --
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (event == null) return
@@ -296,9 +356,11 @@ class GyroController(
         val gx = rawX - biasX
         val gy = rawY - biasY
 
-        // Low-pass фильтр первого порядка.
-        filteredX += smoothing * (gx - filteredX)
-        filteredY += smoothing * (gy - filteredY)
+        // Экспоненциальное сглаживание (EMA):
+        // smooth = alpha * raw + (1 - alpha) * smooth
+        val alpha = smoothingAlpha
+        filteredX = alpha * gx + (1f - alpha) * filteredX
+        filteredY = alpha * gy + (1f - alpha) * filteredY
 
         // Deadzone + ремасштабирование.
         var vx = applyDeadZone(filteredX, deadZone) * sensitivityX
@@ -356,8 +418,8 @@ class GyroController(
 
         filteredX = 0f
         filteredY = 0f
-        accumulatorX = 0f
-        accumulatorY = 0f
+        remainderX = 0f
+        remainderY = 0f
         lastTimestampNs = 0L
 
         if (finished) {
@@ -384,25 +446,31 @@ class GyroController(
         return sign(value) * rescaled
     }
 
+    /**
+     * Режим MOUSE. Накопитель дробных остатков: remainderX/remainderY сохраняют дробную
+     * часть пикселя между кадрами, пакет MOUSE:<intX>:<intY> отправляется только когда
+     * накопилось целое число пикселей (abs >= 1). Это убирает «залипание» прицела при
+     * медленных поворотах телефона и дрожание при высоких частотах опроса.
+     */
     private fun emitMouse(vx: Float, vy: Float, dtSeconds: Float) {
         val limit = maxMousePerPacket.coerceAtLeast(1)
 
-        accumulatorX += vx * mousePixelsPerRadian * dtSeconds
-        accumulatorY += vy * mousePixelsPerRadian * dtSeconds
+        remainderX += vx * mousePixelsPerRadian * dtSeconds
+        remainderY += vy * mousePixelsPerRadian * dtSeconds
 
-        accumulatorX = accumulatorX.coerceIn(-MAX_ACCUMULATOR, MAX_ACCUMULATOR)
-        accumulatorY = accumulatorY.coerceIn(-MAX_ACCUMULATOR, MAX_ACCUMULATOR)
+        remainderX = remainderX.coerceIn(-MAX_ACCUMULATOR, MAX_ACCUMULATOR)
+        remainderY = remainderY.coerceIn(-MAX_ACCUMULATOR, MAX_ACCUMULATOR)
 
-        var dx = accumulatorX.toInt()
-        var dy = accumulatorY.toInt()
+        var dx = remainderX.toInt()
+        var dy = remainderY.toInt()
 
         if (dx > limit) dx = limit
         if (dx < -limit) dx = -limit
         if (dy > limit) dy = limit
         if (dy < -limit) dy = -limit
 
-        accumulatorX -= dx
-        accumulatorY -= dy
+        remainderX -= dx
+        remainderY -= dy
 
         if (dx != 0 || dy != 0) {
             sink("MOUSE:$dx:$dy")
@@ -443,8 +511,8 @@ class GyroController(
     private fun resetFilterState() {
         filteredX = 0f
         filteredY = 0f
-        accumulatorX = 0f
-        accumulatorY = 0f
+        remainderX = 0f
+        remainderY = 0f
         lastTimestampNs = 0L
         lastSentRX = Float.NaN
         lastSentRY = Float.NaN
