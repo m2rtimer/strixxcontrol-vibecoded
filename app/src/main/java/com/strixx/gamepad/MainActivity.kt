@@ -769,9 +769,9 @@ class MainActivity : AppCompatActivity() {
         val ipRow = LinearLayout(this)
         ipRow.orientation = LinearLayout.HORIZONTAL
 
-        val ip = EditText(this)
+               val ip = EditText(this)
         ip.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        ip.singleLine = true
+        ip.setSingleLine(true)
         ip.setTextColor(COLOR_TEXT)
         ip.setHintTextColor(COLOR_HINT)
         ip.hint = "192.168.1.50"
