@@ -42,6 +42,10 @@ import kotlin.math.roundToInt
  * Вся разметка строится программно — классические View, без Jetpack Compose.
  * Слои:
  *   GamepadCanvasView (весь экран) -> оверлей подключения -> кнопка Edit -> панель правки.
+ *
+ * Транспорт:
+ *   127.0.0.1  -> TCP (USB через "adb reverse tcp:5555 tcp:5555", tcpNoDelay=true);
+ *   остальные  -> UDP (Wi-Fi).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -54,6 +58,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_ACTIVE = "active_profile"
         private const val KEY_GYRO_ENABLED = "gyro_enabled"
         private const val KEY_GYRO_SENS = "gyro_sens"
+        private const val KEY_GYRO_ALPHA = "gyro_alpha"
+        private const val KEY_GYRO_HZ = "gyro_hz"
         private const val KEY_INVERT_X = "invert_x"
         private const val KEY_INVERT_Y = "invert_y"
         private const val KEY_GYRO_GAMEPAD = "gyro_gamepad"
@@ -67,47 +73,14 @@ class MainActivity : AppCompatActivity() {
         private const val COLOR_ACCENT = 0xFF0A84FF.toInt()
         private const val COLOR_TEXT = 0xFFFFFFFF.toInt()
         private const val COLOR_HINT = 0xFF9AA4B2.toInt()
+
+        private const val USB_HOST = "127.0.0.1"
     }
 
-    // ------------------------------------------------------------- команды ---
+    /** Пара «подпись в Spinner — значение команды протокола». */
+    private data class CommandChoice(val label: String, val value: String)
 
-    private val commandValues = arrayOf(
-        "KEY:LMB", "KEY:RMB", "KEY:MMB", "KEY:MB4", "KEY:MB5",
-        "KEY:W", "KEY:A", "KEY:S", "KEY:D", "KEY:SPACE", "KEY:LSHIFT", "KEY:LCTRL",
-        "KEY:C", "KEY:R", "KEY:E", "KEY:F", "KEY:G", "KEY:Q", "KEY:TAB", "KEY:ESC",
-        "KEY:1", "KEY:2", "KEY:3", "KEY:4", "KEY:5",
-        "XBTN:A", "XBTN:B", "XBTN:X", "XBTN:Y", "XBTN:LB", "XBTN:RB",
-        "XBTN:LT", "XBTN:RT", "XBTN:LS", "XBTN:RS", "XBTN:START", "XBTN:BACK"
-    )
-
-    private val commandLabels = arrayOf(
-        "Мышь: ЛКМ", "Мышь: ПКМ", "Мышь: Колесико", "Мышь: Боковая 1", "Мышь: Боковая 2",
-        "Клавиша W", "Клавиша A", "Клавиша S", "Клавиша D",
-        "Space / Прыжок", "Left Shift / Бег", "Left Ctrl / Присед",
-        "Клавиша C", "Клавиша R", "Клавиша E", "Клавиша F", "Клавиша G", "Клавиша Q",
-        "Tab", "Esc",
-        "Цифра 1", "Цифра 2", "Цифра 3", "Цифра 4", "Цифра 5",
-        "Xbox A", "Xbox B", "Xbox X", "Xbox Y", "Xbox LB", "Xbox RB",
-        "Xbox LT", "Xbox RT", "Xbox LS", "Xbox RS", "Xbox Start", "Xbox Back"
-    )
-
-    private val triggerValues = arrayOf(
-        "XAXIS:RT", "XAXIS:LT", "XBTN:RB", "XBTN:LB", "XBTN:RT", "XBTN:LT"
-    )
-
-    private val triggerLabels = arrayOf(
-        "Xbox RT (аналоговый триггер)", "Xbox LT (аналоговый триггер)",
-        "Xbox RB (бампер)", "Xbox LB (бампер)",
-        "Xbox RT (как кнопка)", "Xbox LT (как кнопка)"
-    )
-
-    private val stickValues = arrayOf("WASD", "ARROWS", "LXLY", "RXRY")
-    private val stickLabels = arrayOf(
-        "WASD (KEY:W/A/S/D)", "Стрелки (KEY:UP/LEFT/DOWN/RIGHT)",
-        "Xbox левый стик (XAXIS:LX/LY)", "Xbox правый стик (XAXIS:RX/RY)"
-    )
-
-    // --------------------------------------------------------------- поля ---
+    // ------------------------------------------------------------- поля ---
 
     private lateinit var prefs: SharedPreferences
     private lateinit var gson: Gson
@@ -136,6 +109,8 @@ class MainActivity : AppCompatActivity() {
 
     private var gyroEnabledActive: Boolean = false
     private var gyroSens: Float = 1.0f
+    private var gyroAlpha: Float = 0.35f
+    private var gyroHz: Int = 0
     private var invertX: Boolean = false
     private var invertY: Boolean = false
     private var gyroGamepadMode: Boolean = false
@@ -158,7 +133,7 @@ class MainActivity : AppCompatActivity() {
             PORT
         )
 
-        gyro = GyroController(this) { packet -> udp.send(packet) }
+        gyro = GyroController(this) { packet -> sendPacket(packet) }
         gyro.onSample = { x, y ->
             if (canvasView.hasGyroIndicator()) {
                 canvasView.setGyroState(gyro.isRunning, x, y)
@@ -171,7 +146,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         canvasView = GamepadCanvasView(this)
-        canvasView.onPacket = { packet -> udp.send(packet) }
+        canvasView.onPacket = { packet -> sendPacket(packet) }
         canvasView.onProfileChanged = { saveProfiles() }
         canvasView.onSelectionChanged = { _ -> }
         root.addView(canvasView, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -232,11 +207,45 @@ class MainActivity : AppCompatActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    // -------------------------------------------------------- отправка пакетов ---
+
+    /**
+     * Шлёт пакет в сеть. Приводит пакеты колесика к формату протокола:
+     * GamepadCanvasView для кнопки с командой "WHEEL:1" формирует "WHEEL:1:1"
+     * (нажатие) и "WHEEL:1:0" (отпускание). На сервер должно уйти только "WHEEL:1"
+     * и только по нажатию.
+     */
+    private fun sendPacket(raw: String) {
+        val packet = normalizePacket(raw)
+        if (packet.isEmpty()) return
+        udp.send(packet)
+    }
+
+    private fun normalizePacket(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+
+        if (trimmed.regionMatches(0, "WHEEL:", 0, 6, ignoreCase = true)) {
+            val parts = trimmed.split(":")
+            if (parts.size >= 3) {
+                val direction = parts[1].trim()
+                val pressed = parts[2].trim() == "1"
+                if (!pressed) return ""
+                return "WHEEL:$direction"
+            }
+            return trimmed
+        }
+
+        return trimmed
+    }
+
     // ------------------------------------------------------------- настройки ---
 
     private fun loadSettings() {
         gyroEnabledActive = prefs.getBoolean(KEY_GYRO_ENABLED, false)
         gyroSens = prefs.getFloat(KEY_GYRO_SENS, 1.0f).coerceIn(0.2f, 4.0f)
+        gyroAlpha = prefs.getFloat(KEY_GYRO_ALPHA, 0.35f).coerceIn(0.10f, 1.0f)
+        gyroHz = prefs.getInt(KEY_GYRO_HZ, 0)
         invertX = prefs.getBoolean(KEY_INVERT_X, false)
         invertY = prefs.getBoolean(KEY_INVERT_Y, false)
         gyroGamepadMode = prefs.getBoolean(KEY_GYRO_GAMEPAD, false)
@@ -246,6 +255,8 @@ class MainActivity : AppCompatActivity() {
         prefs.edit()
             .putBoolean(KEY_GYRO_ENABLED, gyroEnabledActive)
             .putFloat(KEY_GYRO_SENS, gyroSens)
+            .putFloat(KEY_GYRO_ALPHA, gyroAlpha)
+            .putInt(KEY_GYRO_HZ, gyroHz)
             .putBoolean(KEY_INVERT_X, invertX)
             .putBoolean(KEY_INVERT_Y, invertY)
             .putBoolean(KEY_GYRO_GAMEPAD, gyroGamepadMode)
@@ -257,7 +268,9 @@ class MainActivity : AppCompatActivity() {
         gyro.sensitivityY = gyroSens
         gyro.invertX = invertX
         gyro.invertY = invertY
+        gyro.smoothingAlpha = gyroAlpha
         gyro.mousePixelsPerRadian = BASE_PIXELS_PER_RADIAN * gyroSens
+        gyro.setSamplingHz(gyroHz)
         gyro.mode = if (gyroGamepadMode) {
             GyroController.Mode.GAMEPAD
         } else {
@@ -328,7 +341,7 @@ class MainActivity : AppCompatActivity() {
         val profile = activeProfile() ?: return
         profile.normalize()
         canvasView.setProfile(profile)
-        canvasView.onPacket = { packet -> udp.send(packet) }
+        canvasView.onPacket = { packet -> sendPacket(packet) }
         canvasView.onProfileChanged = { saveProfiles() }
     }
 
@@ -502,19 +515,25 @@ class MainActivity : AppCompatActivity() {
         return box
     }
 
-    private fun createCommandSpinner(
-        labels: Array<String>,
-        values: Array<String>,
-        current: String,
+    private fun createChoiceSpinner(
+        choices: List<CommandChoice>,
+        currentValue: String,
         onPick: (String) -> Unit
     ): Spinner {
+        val labels = ArrayList<String>()
+        val values = ArrayList<String>()
+        for (choice in choices) {
+            labels.add(choice.label)
+            values.add(choice.value)
+        }
+
         val spinner = Spinner(this)
         spinner.background = fieldBackground()
-        spinner.adapter = darkAdapter(labels.toList())
+        spinner.adapter = darkAdapter(labels)
 
         var index = 0
         for (i in values.indices) {
-            if (values[i] == current) {
+            if (values[i] == currentValue) {
                 index = i
                 break
             }
@@ -542,6 +561,180 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
+    // ------------------------------------------- списки команд (полный ввод) ---
+
+    /**
+     * Полный список привязываемых команд:
+     *  - Мышь: ЛКМ/ПКМ/колесико/боковые/колесико вверх/вниз;
+     *  - Клавиатура: A-Z, 0-9, управляющие, стрелки, знаки препинания;
+     *  - F-клавиши F1-F12;
+     *  - Numpad 0-9, Add/Sub/Mul/Div/Enter/Dot;
+     *  - Xbox: A/B/X/Y, LB/RB, LT/RT, LS/RS, Start/Back.
+     */
+    private fun buildCommandChoices(): ArrayList<CommandChoice> {
+        val items = ArrayList<CommandChoice>()
+
+        // --- Мышь ---
+        items.add(CommandChoice("Мышь: ЛКМ", "KEY:LMB"))
+        items.add(CommandChoice("Мышь: ПКМ", "KEY:RMB"))
+        items.add(CommandChoice("Мышь: Нажатие колесика", "KEY:MMB"))
+        items.add(CommandChoice("Мышь: Боковая 1", "KEY:MB4"))
+        items.add(CommandChoice("Мышь: Боковая 2", "KEY:MB5"))
+        items.add(CommandChoice("Мышь: Колесико вверх", "WHEEL:1"))
+        items.add(CommandChoice("Мышь: Колесико вниз", "WHEEL:-1"))
+
+        // --- Клавиши: буквы A-Z ---
+        for (ch in 'A'..'Z') {
+            items.add(CommandChoice("Клавиша: $ch", "KEY:$ch"))
+        }
+
+        // --- Клавиши: цифры верхнего ряда 0-9 ---
+        for (d in '0'..'9') {
+            items.add(CommandChoice("Клавиша: $d", "KEY:$d"))
+        }
+
+        // --- Клавиши: управляющие и модификаторы ---
+        val controlKeys = listOf(
+            Pair("SPACE", "Пробел"),
+            Pair("ENTER", "Enter"),
+            Pair("TAB", "Tab"),
+            Pair("ESC", "Esc"),
+            Pair("BACKSPACE", "Backspace"),
+            Pair("CAPSLOCK", "Caps Lock"),
+            Pair("LSHIFT", "Left Shift"),
+            Pair("RSHIFT", "Right Shift"),
+            Pair("LCTRL", "Left Ctrl"),
+            Pair("RCTRL", "Right Ctrl"),
+            Pair("LALT", "Left Alt"),
+            Pair("RALT", "Right Alt"),
+            Pair("LWIN", "Left Win"),
+            Pair("INSERT", "Insert"),
+            Pair("DELETE", "Delete"),
+            Pair("HOME", "Home"),
+            Pair("END", "End"),
+            Pair("PAGEUP", "Page Up"),
+            Pair("PAGEDOWN", "Page Down"),
+            Pair("PRINTSCREEN", "Print Screen"),
+            Pair("PAUSE", "Pause"),
+            Pair("NUMLOCK", "Num Lock"),
+            Pair("SCROLLLOCK", "Scroll Lock")
+        )
+        for ((code, human) in controlKeys) {
+            items.add(CommandChoice("Клавиша: $human", "KEY:$code"))
+        }
+
+        // --- Клавиши: стрелки ---
+        items.add(CommandChoice("Стрелка: Вверх", "KEY:UP"))
+        items.add(CommandChoice("Стрелка: Вниз", "KEY:DOWN"))
+        items.add(CommandChoice("Стрелка: Влево", "KEY:LEFT"))
+        items.add(CommandChoice("Стрелка: Вправо", "KEY:RIGHT"))
+
+        // --- Клавиши: знаки препинания ---
+        val punctuation = listOf(
+            Pair("GRAVE", "Тильда / Ё (`)"),
+            Pair("MINUS", "Минус (-)"),
+            Pair("EQUALS", "Равно (=)"),
+            Pair("LBRACKET", "Скобка ["),
+            Pair("RBRACKET", "Скобка ]"),
+            Pair("BACKSLASH", "Обратный слэш (\\)"),
+            Pair("SEMICOLON", "Точка с запятой (;)"),
+            Pair("APOSTROPHE", "Кавычка (')"),
+            Pair("COMMA", "Запятая (,)"),
+            Pair("PERIOD", "Точка (.)"),
+            Pair("SLASH", "Слэш (/)")
+        )
+        for ((code, human) in punctuation) {
+            items.add(CommandChoice("Клавиша: $human", "KEY:$code"))
+        }
+
+        // --- F-клавиши ---
+        for (i in 1..12) {
+            items.add(CommandChoice("F-клавиши: F$i", "KEY:F$i"))
+        }
+
+        // --- Numpad ---
+        for (i in 0..9) {
+            items.add(CommandChoice("Numpad: Num$i", "KEY:NUM$i"))
+        }
+        items.add(CommandChoice("Numpad: Add (+)", "KEY:NUM_ADD"))
+        items.add(CommandChoice("Numpad: Sub (-)", "KEY:NUM_SUB"))
+        items.add(CommandChoice("Numpad: Mul (*)", "KEY:NUM_MUL"))
+        items.add(CommandChoice("Numpad: Div (/)", "KEY:NUM_DIV"))
+        items.add(CommandChoice("Numpad: Enter", "KEY:NUM_ENTER"))
+        items.add(CommandChoice("Numpad: Dot (.)", "KEY:NUM_DOT"))
+
+        // --- Xbox ---
+        items.add(CommandChoice("Xbox: A", "XBTN:A"))
+        items.add(CommandChoice("Xbox: B", "XBTN:B"))
+        items.add(CommandChoice("Xbox: X", "XBTN:X"))
+        items.add(CommandChoice("Xbox: Y", "XBTN:Y"))
+        items.add(CommandChoice("Xbox: LB", "XBTN:LB"))
+        items.add(CommandChoice("Xbox: RB", "XBTN:RB"))
+        items.add(CommandChoice("Xbox: LT", "XBTN:LT"))
+        items.add(CommandChoice("Xbox: RT", "XBTN:RT"))
+        items.add(CommandChoice("Xbox: LS", "XBTN:LS"))
+        items.add(CommandChoice("Xbox: RS", "XBTN:RS"))
+        items.add(CommandChoice("Xbox: Start", "XBTN:START"))
+        items.add(CommandChoice("Xbox: Back", "XBTN:BACK"))
+
+        return items
+    }
+
+    private fun commandChoicesFor(current: String): ArrayList<CommandChoice> {
+        val list = ArrayList<CommandChoice>()
+        list.add(CommandChoice("— Не назначено —", ""))
+        list.addAll(buildCommandChoices())
+
+        val trimmed = current.trim()
+        if (trimmed.isNotEmpty()) {
+            var exists = false
+            for (item in list) {
+                if (item.value == trimmed) {
+                    exists = true
+                    break
+                }
+            }
+            if (!exists) {
+                list.add(CommandChoice("$trimmed (текущая команда)", trimmed))
+            }
+        }
+        return list
+    }
+
+    private fun triggerChoicesFor(current: String): ArrayList<CommandChoice> {
+        val list = ArrayList<CommandChoice>()
+        list.add(CommandChoice("Xbox RT (аналоговый триггер)", "XAXIS:RT"))
+        list.add(CommandChoice("Xbox LT (аналоговый триггер)", "XAXIS:LT"))
+        list.add(CommandChoice("Xbox RB (бампер)", "XBTN:RB"))
+        list.add(CommandChoice("Xbox LB (бампер)", "XBTN:LB"))
+        list.add(CommandChoice("Xbox RT (как кнопка)", "XBTN:RT"))
+        list.add(CommandChoice("Xbox LT (как кнопка)", "XBTN:LT"))
+
+        val trimmed = current.trim()
+        if (trimmed.isNotEmpty()) {
+            var exists = false
+            for (item in list) {
+                if (item.value == trimmed) {
+                    exists = true
+                    break
+                }
+            }
+            if (!exists) {
+                list.add(CommandChoice("$trimmed (текущая команда)", trimmed))
+            }
+        }
+        return list
+    }
+
+    private fun stickChoices(): ArrayList<CommandChoice> {
+        val list = ArrayList<CommandChoice>()
+        list.add(CommandChoice("WASD (KEY:W/A/S/D)", "WASD"))
+        list.add(CommandChoice("Стрелки (KEY:UP/LEFT/DOWN/RIGHT)", "ARROWS"))
+        list.add(CommandChoice("Xbox левый стик (XAXIS:LX/LY)", "LXLY"))
+        list.add(CommandChoice("Xbox правый стик (XAXIS:RX/RY)", "RXRY"))
+        return list
+    }
+
     // -------------------------------------------------- оверлей подключения ---
 
     private fun buildConnectOverlay() {
@@ -562,7 +755,7 @@ class MainActivity : AppCompatActivity() {
         panel.addView(title)
 
         val subtitle = TextView(this)
-        subtitle.text = "Клиент ввода для PC-сервера (UDP 5555)"
+        subtitle.text = "UDP 5555 (Wi-Fi) / TCP 5555 (USB, adb reverse)"
         subtitle.setTextColor(COLOR_HINT)
         subtitle.textSize = 12f
         subtitle.gravity = Gravity.CENTER
@@ -571,17 +764,37 @@ class MainActivity : AppCompatActivity() {
 
         panel.addView(dialogLabel("IP-адрес ПК"))
 
+        val ipRow = LinearLayout(this)
+        ipRow.orientation = LinearLayout.HORIZONTAL
+
         val ip = EditText(this)
         ip.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        ip.isSingleLine = true
+        ip.singleLine = true
         ip.setTextColor(COLOR_TEXT)
         ip.setHintTextColor(COLOR_HINT)
         ip.hint = "192.168.1.50"
         ip.background = fieldBackground()
         ip.setPadding(dp(10f).toInt(), dp(9f).toInt(), dp(10f).toInt(), dp(9f).toInt())
         ip.setText(prefs.getString(KEY_IP, ""))
-        panel.addView(ip)
+        ipRow.addView(ip, LinearLayout.LayoutParams(0, WRAP, 1f))
         ipEdit = ip
+
+        val usbButton = Button(this)
+        usbButton.text = "USB (127.0.0.1)"
+        styleButton(usbButton, filled = false)
+        usbButton.textSize = 12f
+        usbButton.setPadding(dp(10f).toInt(), dp(8f).toInt(), dp(10f).toInt(), dp(8f).toInt())
+        usbButton.setOnClickListener {
+            ipEdit.setText(USB_HOST)
+            ipEdit.setSelection(ipEdit.text.length)
+            statusTextView.text = "USB: TCP 127.0.0.1:5555 (adb reverse tcp:5555 tcp:5555)"
+            toast("USB-адрес установлен: $USB_HOST")
+        }
+        val usbParams = LinearLayout.LayoutParams(WRAP, WRAP)
+        usbParams.setMargins(dp(8f).toInt(), 0, 0, 0)
+        ipRow.addView(usbButton, usbParams)
+
+        panel.addView(ipRow)
 
         panel.addView(dialogLabel("Профиль раскладки"))
 
@@ -752,7 +965,8 @@ class MainActivity : AppCompatActivity() {
         editButton.visibility = View.VISIBLE
         setEditMode(false)
 
-        toast("Подключение к " + ip + ":" + PORT)
+        val transportName = if (UdpClient.isLocalHost(ip)) "TCP/USB" else "UDP/Wi-Fi"
+        toast("Подключение к " + ip + ":" + PORT + " (" + transportName + ")")
     }
 
     // ------------------------------------------------------------- диалоги ---
@@ -879,20 +1093,24 @@ class MainActivity : AppCompatActivity() {
         when (element.type) {
             ControlType.BUTTON -> {
                 content.addView(dialogLabel("Привязанная команда"))
-                val options = commandOptions(element.command)
                 content.addView(
-                    createCommandSpinner(options.first, options.second, element.command) { v ->
-                        pickedCommand = v
+                    createChoiceSpinner(
+                        commandChoicesFor(element.command),
+                        element.command
+                    ) { value ->
+                        pickedCommand = value
                     }
                 )
             }
 
             ControlType.TRIGGER -> {
                 content.addView(dialogLabel("Триггер / бампер"))
-                val options = triggerOptions(pickedTrigger)
                 content.addView(
-                    createCommandSpinner(options.first, options.second, pickedTrigger) { v ->
-                        pickedTrigger = v
+                    createChoiceSpinner(
+                        triggerChoicesFor(pickedTrigger),
+                        pickedTrigger
+                    ) { value ->
+                        pickedTrigger = value
                     }
                 )
             }
@@ -900,12 +1118,11 @@ class MainActivity : AppCompatActivity() {
             ControlType.STICK -> {
                 content.addView(dialogLabel("Режим стика"))
                 content.addView(
-                    createCommandSpinner(
-                        stickLabels,
-                        stickValues,
+                    createChoiceSpinner(
+                        stickChoices(),
                         detectStickPreset(element)
-                    ) { v ->
-                        pickedStick = v
+                    ) { value ->
+                        pickedStick = value
                     }
                 )
             }
@@ -999,6 +1216,50 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        content.addView(dialogLabel("Плавность гироскопа (EMA alpha: 0.1 — плавно, 1.0 — резко)"))
+        var newAlpha = gyroAlpha
+        content.addView(
+            buildSeekBlock("Плавность", 0.10f, 1.00f, gyroAlpha) { v ->
+                newAlpha = v
+            }
+        )
+
+        content.addView(dialogLabel("Частота опроса гироскопа"))
+
+        val hzLabels = arrayOf("60 Гц", "120 Гц", "200 Гц", "Макс / GAME")
+        val hzValues = intArrayOf(60, 120, 200, 0)
+
+        var newHz = gyroHz
+        val hzSpinner = Spinner(this)
+        hzSpinner.background = fieldBackground()
+        hzSpinner.adapter = darkAdapter(hzLabels.toList())
+
+        var hzIndex = hzValues.size - 1
+        for (i in hzValues.indices) {
+            if (hzValues[i] == gyroHz) {
+                hzIndex = i
+                break
+            }
+        }
+        hzSpinner.setSelection(hzIndex, false)
+        hzSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                if (position in hzValues.indices) {
+                    newHz = hzValues[position]
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {
+                // Не используется.
+            }
+        }
+        content.addView(hzSpinner)
+
         var newInvertX = invertX
         content.addView(
             buildCheckRow("Инверсия оси X гироскопа", invertX) { v ->
@@ -1031,6 +1292,8 @@ class MainActivity : AppCompatActivity() {
                 profile.normalize()
 
                 gyroSens = newSens
+                gyroAlpha = newAlpha
+                gyroHz = newHz
                 invertX = newInvertX
                 invertY = newInvertY
                 gyroGamepadMode = newGamepad
@@ -1044,41 +1307,6 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Отмена", null)
             .show()
-    }
-
-    // ------------------------------------------------------ списки команд ---
-
-    private fun commandOptions(current: String): Pair<Array<String>, Array<String>> {
-        val labels = ArrayList<String>()
-        val values = ArrayList<String>()
-
-        labels.add("— Не назначено —")
-        values.add("")
-
-        labels.addAll(commandLabels.toList())
-        values.addAll(commandValues.toList())
-
-        if (current.isNotEmpty() && !values.contains(current)) {
-            labels.add(current + " (текущая)")
-            values.add(current)
-        }
-
-        return Pair(labels.toTypedArray(), values.toTypedArray())
-    }
-
-    private fun triggerOptions(current: String): Pair<Array<String>, Array<String>> {
-        val labels = ArrayList<String>()
-        val values = ArrayList<String>()
-
-        labels.addAll(triggerLabels.toList())
-        values.addAll(triggerValues.toList())
-
-        if (current.isNotEmpty() && !values.contains(current)) {
-            labels.add(current + " (текущая)")
-            values.add(current)
-        }
-
-        return Pair(labels.toTypedArray(), values.toTypedArray())
     }
 
     // --------------------------------------------------------- пресеты стика ---
