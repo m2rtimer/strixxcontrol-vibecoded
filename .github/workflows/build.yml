@@ -26,18 +26,46 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept licenses and install Android SDK 36
+      - name: Configure Android SDK
         run: |
-          yes | sdkmanager --licenses || true
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$SDK" ]; then
+            SDK="/usr/local/lib/android/sdk"
+          fi
+          echo "Using Android SDK at: $SDK"
+          ls -la "$SDK" || true
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK 36
+        run: |
+          set -e
+          if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "sdkmanager не найден — скачиваю command-line tools..."
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            cd "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q cmdline-tools.zip
+            rm -rf latest
+            mv cmdline-tools latest
+            rm -f cmdline-tools.zip
+            echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+            export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          fi
+
+          sdkmanager --version
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-36"
-          BUILD_TOOLS=$(sdkmanager --list 2>/dev/null | grep -o 'build-tools;3[0-9][0-9.]*' | sort -V | tail -1 | cut -d';' -f2 || true)
+
+          BUILD_TOOLS=$(sdkmanager --list 2>/dev/null | grep -o 'build-tools;3[0-9][0-9.]*' | sed 's/build-tools;//' | sort -V | tail -1 || true)
           echo "Detected build-tools: ${BUILD_TOOLS}"
           if [ -n "${BUILD_TOOLS}" ]; then
             sdkmanager "build-tools;${BUILD_TOOLS}"
           fi
+
           sdkmanager --list_installed
 
       - name: Generate keystore.jks (fixed startdate)
@@ -46,8 +74,8 @@ jobs:
             keytool -genkeypair -v \
               -keystore keystore.jks \
               -storepass android \
-              -alias strixxkey \
               -keypass android \
+              -alias strixxkey \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
