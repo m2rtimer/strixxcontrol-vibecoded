@@ -9,56 +9,44 @@ import android.util.Log
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.math.sign
 
 /**
  * Гироскоп -> пакеты протокола.
- *
- * Два режима ([Mode]):
- *  - MOUSE   : интегрирует угловую скорость по времени и отправляет относительный сдвиг
- *              "MOUSE:<dx>:<dy>" (с накопителем дробных остатков, чтобы не терять мелкие
- *              движения и не «залипать» прицелу);
- *  - GAMEPAD : отправляет "XAXIS:RX:<float>" и "XAXIS:RY:<float>" (правый стик Xbox).
- *
+
  * Обработка сигнала:
- *  1) калибровка нуля (bias) по N сэмплам в покое — [startCalibration];
- *  2) экспоненциальное сглаживание EMA: smooth = alpha * raw + (1 - alpha) * smooth,
- *     коэффициент плавности [smoothingAlpha] (0.10 .. 1.00) задаётся ползунком в настройках;
- *  3) deadzone с ремасштабированием ([deadZone] в рад/с) — убирает дрожание, не съедая диапазон;
- *  4) чувствительность по осям ([sensitivityX], [sensitivityY]) и инверсия ([invertX], [invertY]);
- *  5) опциональная перестановка осей ([swapAxes]);
- *  6) частота опроса [setSamplingHz] (60/120/200 Гц или 0 = SENSOR_DELAY_GAME):
- *     период в микросекундах = 1_000_000 / hz.
- *
- * Потокобезопасность: [start], [stop], [setSamplingHz] вызываются с UI-потока;
- * [onSensorChanged] система вызывает в том же (основном) потоке, гонок нет.
+ *  1) deadzone ([deadzone], рад/с) — мелкий шум обнуляется;
+ *  2) экспоненциальное сглаживание EMA:
+ *     smooth = smoothingAlpha * raw + (1 - smoothingAlpha) * smooth;
+ *  3) инверсия осей ([invertX], [invertY]);
+ *  4) в режиме мыши накапливаются дробные пиксели ([remX], [remY]) и отправляется
+ *     MOUSE:<dx>:<dy> только когда накопился целый пиксель;
+ *  5) в режиме стика Xbox отправляются XAXIS:RX:<v> и XAXIS:RY:<v>;
+ *  6) если [adsOnly] == true, движения отправляются только при [isAimingActive].
+
+ * Частота опроса задаётся [setPollingRateHz]: 60/120/200 Гц или 0 (SENSOR_DELAY_GAME).
  */
 class GyroController(
     context: Context,
-    private val sink: (String) -> Unit = {}
+    private val udpClient: UdpClient
 ) : SensorEventListener {
 
-    enum class Mode {
-        MOUSE,
-        GAMEPAD
-    }
-
     companion object {
-        private const val TAG: String = "GyroController"
-        private const val MIN_DT: Float = 0.001f
-        private const val MAX_DT: Float = 0.100f
-        private const val DEFAULT_CALIBRATION_SAMPLES: Int = 60
-        private const val MAX_ACCUMULATOR: Float = 4000f
+        private const val TAG = "GyroController"
 
-        const val HZ_DEFAULT: Int = 0
-        const val HZ_MIN: Int = 20
-        const val HZ_MAX: Int = 1000
+        /** Множитель перевода «рад/с * сек» в пиксели при sensitivity = 1. */
+        private const val PIXEL_GAIN = 100f
 
-        fun periodMicrosFor(hz: Int): Int {
-            if (hz <= 0) return SensorManager.SENSOR_DELAY_GAME
-            val clamped = hz.coerceIn(HZ_MIN, HZ_MAX)
-            return 1_000_000 / clamped
-        }
+        private const val MIN_DT = 0.001f
+        private const val MAX_DT = 0.1f
+
+        /** Ограничение накопления пикселей между кадрами. */
+        private const val MAX_PIXELS_ACCUM = 400f
+
+        /** Делитель чувствительности для режима стика Xbox. */
+        private const val XBOX_STICK_DIVISOR = 20f
+
+        /** Минимальное изменение значения стика, при котором отправляется пакет. */
+        private const val AXIS_EPSILON = 0.01f
     }
 
     private val appContext: Context = context.applicationContext
@@ -69,454 +57,276 @@ class GyroController(
     private val gyroscope: Sensor? =
         sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
-    private val calibrationLock = Any()
-
+    /** Доступен ли гироскоп на устройстве. */
     val isAvailable: Boolean
         get() = sensorManager != null && gyroscope != null
 
-    // ------------------------------------------------------------- настройки --
+    // ------------------------------------------------------------ настройки --
 
-    var mode: Mode = Mode.MOUSE
+    /** Включён ли гироскоп. При изменении сам запускает/останавливает слушатель. */
+    var isEnabled: Boolean = false
         set(value) {
             if (field == value) return
-            val wasGamepad = field == Mode.GAMEPAD
             field = value
-            resetFilterState()
-            if (wasGamepad) {
-                sendNeutralGamepad()
-            }
+            if (value) start() else stop()
         }
 
-    /** Множитель чувствительности по оси X гироскопа. */
-    var sensitivityX: Float = 1.0f
+    var sensitivityX: Float = 15f
 
-    /** Множитель чувствительности по оси Y гироскопа. */
-    var sensitivityY: Float = 1.0f
+    var sensitivityY: Float = 15f
 
     var invertX: Boolean = false
 
     var invertY: Boolean = false
 
-    /** Меняет оси местами (гироскоп Y -> горизонталь, гироскоп X -> вертикаль). */
-    var swapAxes: Boolean = false
-
-    /** Порог мёртвой зоны в рад/с (0..0.99). */
-    var deadZone: Float = 0.020f
-        set(value) {
-            field = value.coerceIn(0f, 0.99f)
-        }
-
-    /**
-     * Коэффициент EMA-фильтра (плавность):
-     *   smooth = alpha * raw + (1 - alpha) * smooth
-     * 1.0 — без сглаживания (максимальная отзывчивость),
-     * 0.1 — сильное сглаживание (максимальная плавность).
-     */
+    /** Коэффициент EMA-фильтра (0.1 — максимальное сглаживание, 1.0 — выключен). */
     var smoothingAlpha: Float = 0.35f
         set(value) {
-            field = value.coerceIn(0.10f, 1.0f)
+            field = value.coerceIn(0.1f, 1.0f)
         }
 
-    /** Псевдоним для обратной совместимости (то же, что [smoothingAlpha]). */
-    var smoothing: Float
-        get() = smoothingAlpha
+    /** Мёртвая зона в рад/с (0..0.5). */
+    var deadzone: Float = 0.02f
         set(value) {
-            smoothingAlpha = value
+            field = value.coerceIn(0f, 0.5f)
         }
 
-    /** Пикселей на радиан для режима MOUSE. */
-    var mousePixelsPerRadian: Float = 1100f
-        set(value) {
-            field = value.coerceIn(50f, 20000f)
-        }
+    /** Если true — гироскоп отправляет данные только при активном прицеливании. */
+    var adsOnly: Boolean = false
 
-    /** Максимальный сдвиг мыши за один пакет, пикселей. */
-    var maxMousePerPacket: Int = 90
-        set(value) {
-            field = value.coerceIn(1, 2000)
-        }
+    /** Зажата ли на экране кнопка прицеливания (RMB / LT). */
+    var isAimingActive: Boolean = false
 
-    /** Множитель рад/с -> значение стика для режима GAMEPAD. */
-    var gamepadScale: Float = 1.60f
-        set(value) {
-            field = value.coerceIn(0.1f, 10f)
-        }
+    /** Если true — вместо MOUSE отправляются XAXIS:RX / XAXIS:RY (правый стик Xbox). */
+    var useXboxStick: Boolean = false
 
-    /** Минимальное изменение значения стика, при котором отправляется XAXIS. */
-    var gamepadEpsilon: Float = 0.015f
-        set(value) {
-            field = value.coerceIn(0.001f, 0.5f)
-        }
+    // ------------------------------------------------------------- состояние --
 
-    /** Запасной вариант частоты: SensorManager.SENSOR_DELAY_FASTEST / _GAME / _UI. */
-    var sensorDelay: Int = SensorManager.SENSOR_DELAY_GAME
+    private var listening: Boolean = false
 
-    /** Необязательный колбэк для отрисовки индикаторов в UI. */
-    var onSample: ((Float, Float) -> Unit)? = null
+    private var pollingHz: Int = 0
 
-    // --------------------------------------------------------- частота опроса --
+    private var periodUs: Int = SensorManager.SENSOR_DELAY_GAME
 
-    @Volatile
-    private var samplingHz: Int = HZ_DEFAULT
+    private var smoothX: Float = 0f
+    private var smoothY: Float = 0f
 
-    val samplingRateHz: Int
-        get() = samplingHz
-
-    /** Период регистрации сенсора в микросекундах: 1_000_000 / hz (0 => SENSOR_DELAY_GAME). */
-    val samplingPeriodUs: Int
-        get() = periodMicrosFor(samplingHz)
-
-    /**
-     * Устанавливает частоту опроса гироскопа в Гц.
-     * 0 — использовать SENSOR_DELAY_GAME (максимально частая доставка).
-     * Если слушатель уже запущен — регистрация пересоздаётся.
-     */
-    fun setSamplingHz(hz: Int) {
-        val clamped = if (hz <= 0) HZ_DEFAULT else hz.coerceIn(HZ_MIN, HZ_MAX)
-        if (clamped == samplingHz) return
-
-        val wasRunning = running
-        if (wasRunning) stop()
-        samplingHz = clamped
-        if (wasRunning) start()
-
-        Log.d(TAG, "Частота опроса гироскопа: " + clamped + " Гц, период " +
-            samplingPeriodUs + " мкс")
-    }
-
-    // --------------------------------------------------------------- state ---
-
-    @Volatile
-    private var running: Boolean = false
-
-    @Volatile
-    private var calibrating: Boolean = false
-
-    @Volatile
-    private var biasX: Float = 0f
-
-    @Volatile
-    private var biasY: Float = 0f
-
-    @Volatile
-    private var lastOutputX: Float = 0f
-
-    @Volatile
-    private var lastOutputY: Float = 0f
-
-    private var filteredX: Float = 0f
-    private var filteredY: Float = 0f
-
-    /** Накопители дробных остатков пикселя между кадрами (режим MOUSE). */
-    private var remainderX: Float = 0f
-    private var remainderY: Float = 0f
+    /** Накопители дробных пикселей между кадрами. */
+    private var remX: Float = 0f
+    private var remY: Float = 0f
 
     private var lastTimestampNs: Long = 0L
-    private var lastSentRX: Float = Float.NaN
-    private var lastSentRY: Float = Float.NaN
 
-    private var calibrationTarget: Int = DEFAULT_CALIBRATION_SAMPLES
-    private var calibrationLeft: Int = 0
-    private var calibrationSumX: Float = 0f
-    private var calibrationSumY: Float = 0f
+    private var lastAxisX: Float = 0f
+    private var lastAxisY: Float = 0f
 
-    val isRunning: Boolean
-        get() = running
+    // ----------------------------------------------------------- управление --
 
-    val isCalibrating: Boolean
-        get() = calibrating
-
-    val outputX: Float
-        get() = lastOutputX
-
-    val outputY: Float
-        get() = lastOutputY
-
-    // ------------------------------------------------------------ управление --
-
-    /** Регистрирует слушатель. Возвращает false, если гироскопа нет. */
-    @Synchronized
-    fun start(): Boolean {
-        if (running) return true
+    /** Запускает слушатель гироскопа (вызывается автоматически при isEnabled = true). */
+    fun start() {
+        if (listening) return
 
         val manager = sensorManager
         val sensor = gyroscope
         if (manager == null || sensor == null) {
             Log.w(TAG, "Гироскоп недоступен на этом устройстве")
-            return false
+            return
         }
 
-        resetFilterState()
-        val registered = manager.registerListener(this, sensor, samplingPeriodUs)
-        running = registered
-
-        if (!registered) {
-            Log.w(TAG, "registerListener вернул false")
-        } else {
-            Log.d(TAG, "Гироскоп запущен, период " + samplingPeriodUs + " мкс")
+        listening = try {
+            manager.registerListener(this, sensor, periodUs)
+        } catch (e: Exception) {
+            Log.w(TAG, "registerListener: ${e.message}")
+            false
         }
-        return registered
+
+        if (!listening) {
+            Log.w(TAG, "Не удалось зарегистрировать слушатель гироскопа")
+        }
     }
 
-    /** Снимает регистрацию и обнуляет состояние стиков. */
-    @Synchronized
+    /** Останавливает слушатель и сбрасывает фильтр/накопители. */
     fun stop() {
-        if (!running) return
-        running = false
-        try {
-            sensorManager?.unregisterListener(this)
-        } catch (e: Exception) {
-            Log.w(TAG, "unregisterListener: ${e.message}")
+        if (listening) {
+            listening = false
+            try {
+                sensorManager?.unregisterListener(this)
+            } catch (e: Exception) {
+                Log.w(TAG, "unregisterListener: ${e.message}")
+            }
         }
-        if (mode == Mode.GAMEPAD) {
-            sendNeutralGamepad()
+
+        resetMotion()
+
+        if (useXboxStick) {
+            sendXboxStick(0f, 0f)
         }
-        resetFilterState()
+    }
+
+    /** Полный сброс ресурсов (вызывать в onDestroy). */
+    fun release() {
+        isEnabled = false
+        stop()
     }
 
     /**
-     * Запускает оценку нуля. На время калибровки пакеты не отправляются:
-     * устройство должно лежать неподвижно ~1–2 секунды.
+     * Устанавливает частоту опроса гироскопа (Гц).
+     * 0 — использовать SensorManager.SENSOR_DELAY_GAME.
+     * Если слушатель активен — перерегистрируется с новым периодом.
      */
-    fun startCalibration(samples: Int = DEFAULT_CALIBRATION_SAMPLES) {
-        val count = if (samples < 10) 10 else samples
-        synchronized(calibrationLock) {
-            calibrationTarget = count
-            calibrationLeft = count
-            calibrationSumX = 0f
-            calibrationSumY = 0f
-            calibrating = true
+    fun setPollingRateHz(hz: Int) {
+        val normalized = if (hz <= 0) 0 else hz.coerceIn(10, 500)
+        pollingHz = normalized
+
+        val newPeriod = if (normalized > 0) {
+            1_000_000 / normalized
+        } else {
+            SensorManager.SENSOR_DELAY_GAME
         }
-        Log.d(TAG, "Калибровка запущена: $count сэмплов")
-    }
 
-    fun cancelCalibration() {
-        synchronized(calibrationLock) {
-            calibrating = false
-            calibrationLeft = 0
-            calibrationSumX = 0f
-            calibrationSumY = 0f
+        if (newPeriod == periodUs) return
+        periodUs = newPeriod
+
+        if (listening) {
+            try {
+                sensorManager?.unregisterListener(this)
+            } catch (e: Exception) {
+                Log.w(TAG, "unregisterListener при смене частоты: ${e.message}")
+            }
+            listening = false
+
+            val manager = sensorManager
+            val sensor = gyroscope
+            if (manager != null && sensor != null && isEnabled) {
+                listening = try {
+                    manager.registerListener(this, sensor, periodUs)
+                } catch (e: Exception) {
+                    Log.w(TAG, "registerListener при смене частоты: ${e.message}")
+                    false
+                }
+            }
         }
+
+        Log.d(TAG, "Частота опроса: $pollingHz Гц, период $periodUs мкс")
     }
 
-    fun resetBias() {
-        biasX = 0f
-        biasY = 0f
-        Log.d(TAG, "Bias сброшен")
-    }
+    /** Текущая выбранная частота опроса в Гц (0 = SENSOR_DELAY_GAME). */
+    fun getPollingRateHz(): Int = pollingHz
 
-    fun getBiasX(): Float = biasX
-
-    fun getBiasY(): Float = biasY
-
-    /** Принудительно отправляет нейтральное положение правого стика. */
-    fun sendNeutralGamepad() {
-        sink("XAXIS:RX:0.000")
-        sink("XAXIS:RY:0.000")
-        lastSentRX = 0f
-        lastSentRY = 0f
-        lastOutputX = 0f
-        lastOutputY = 0f
-    }
-
-    fun release() {
-        stop()
-        cancelCalibration()
-        onSample = null
-    }
+    /** Текущий период опроса в микросекундах. */
+    fun getPeriodUs(): Int = periodUs
 
     // ------------------------------------------------------ SensorEventListener --
 
     override fun onSensorChanged(event: SensorEvent?) {
+        if (!isEnabled) return
         if (event == null) return
+
         val sensor = event.sensor ?: return
         if (sensor.type != Sensor.TYPE_GYROSCOPE) return
-        if (!running) return
 
         val values = event.values ?: return
         if (values.size < 2) return
 
-        val rawX = values[0]
-        val rawY = values[1]
-
-        if (calibrating) {
-            handleCalibrationSample(rawX, rawY)
+        if (adsOnly && !isAimingActive) {
+            if (useXboxStick && (lastAxisX != 0f || lastAxisY != 0f)) {
+                sendXboxStick(0f, 0f)
+            }
+            resetMotion()
             return
         }
 
         val nowNs = event.timestamp
-        val dtSeconds: Float = if (lastTimestampNs == 0L) {
-            MIN_DT
+        var dt = if (lastTimestampNs == 0L) {
+            1f / 60f
         } else {
-            ((nowNs - lastTimestampNs) / 1_000_000_000.0).toFloat()
+            (nowNs - lastTimestampNs) / 1_000_000_000f
         }
         lastTimestampNs = nowNs
-        val safeDt = dtSeconds.coerceIn(MIN_DT, MAX_DT)
+        if (dt <= 0f) dt = 1f / 60f
+        dt = dt.coerceIn(MIN_DT, MAX_DT)
 
-        val gx = rawX - biasX
-        val gy = rawY - biasY
+        var rawX = values[0]
+        var rawY = values[1]
 
-        // Экспоненциальное сглаживание (EMA):
-        // smooth = alpha * raw + (1 - alpha) * smooth
+        // Deadzone: мелкий шум обнуляется.
+        if (abs(rawX) < deadzone) rawX = 0f
+        if (abs(rawY) < deadzone) rawY = 0f
+
+        // EMA: smooth = alpha * raw + (1 - alpha) * smooth.
         val alpha = smoothingAlpha
-        filteredX = alpha * gx + (1f - alpha) * filteredX
-        filteredY = alpha * gy + (1f - alpha) * filteredY
+        smoothX = alpha * rawX + (1f - alpha) * smoothX
+        smoothY = alpha * rawY + (1f - alpha) * smoothY
 
-        // Deadzone + ремасштабирование.
-        var vx = applyDeadZone(filteredX, deadZone) * sensitivityX
-        var vy = applyDeadZone(filteredY, deadZone) * sensitivityY
+        var vx = smoothX
+        var vy = smoothY
 
         if (invertX) vx = -vx
         if (invertY) vy = -vy
 
-        if (swapAxes) {
-            val tmp = vx
-            vx = vy
-            vy = tmp
+        if (useXboxStick) {
+            val axisX = (vx * sensitivityX / XBOX_STICK_DIVISOR).coerceIn(-1f, 1f)
+            val axisY = (vy * sensitivityY / XBOX_STICK_DIVISOR).coerceIn(-1f, 1f)
+            sendXboxStick(axisX, axisY)
+            return
         }
 
-        lastOutputX = vx
-        lastOutputY = vy
-        onSample?.invoke(vx, vy)
+        val pxPerRadX = sensitivityX * PIXEL_GAIN
+        val pxPerRadY = sensitivityY * PIXEL_GAIN
 
-        when (mode) {
-            Mode.MOUSE -> emitMouse(vx, vy, safeDt)
-            Mode.GAMEPAD -> emitGamepad(vx, vy)
+        remX += vx * pxPerRadX * dt
+        remY += vy * pxPerRadY * dt
+
+        remX = remX.coerceIn(-MAX_PIXELS_ACCUM, MAX_PIXELS_ACCUM)
+        remY = remY.coerceIn(-MAX_PIXELS_ACCUM, MAX_PIXELS_ACCUM)
+
+        val dx = remX.toInt()
+        val dy = remY.toInt()
+        remX -= dx
+        remY -= dy
+
+        if (dx != 0 || dy != 0) {
+            udpClient.send("MOUSE:$dx:$dy")
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-        // Не используется: TYPE_GYROSCOPE не требует реакции на изменение точности.
+        // Не используется: для TYPE_GYROSCOPE изменение точности не требует реакции.
     }
 
-    // ------------------------------------------------------------- processing --
+    // ------------------------------------------------------------ внутреннее --
 
-    private fun handleCalibrationSample(rawX: Float, rawY: Float) {
-        val finished: Boolean
-        val computedBiasX: Float
-        val computedBiasY: Float
+    private fun sendXboxStick(axisX: Float, axisY: Float) {
+        val rx = roundTo3(axisX)
+        val ry = roundTo3(axisY)
 
-        synchronized(calibrationLock) {
-            calibrationSumX += rawX
-            calibrationSumY += rawY
-            calibrationLeft -= 1
+        val prevX = lastAxisX
+        val prevY = lastAxisY
 
-            if (calibrationLeft <= 0) {
-                val divisor = calibrationTarget.coerceAtLeast(1).toFloat()
-                computedBiasX = calibrationSumX / divisor
-                computedBiasY = calibrationSumY / divisor
-                biasX = computedBiasX
-                biasY = computedBiasY
-                calibrating = false
-                finished = true
-            } else {
-                computedBiasX = biasX
-                computedBiasY = biasY
-                finished = false
-            }
+        if (rx != prevX && (abs(rx - prevX) >= AXIS_EPSILON || rx == 0f)) {
+            lastAxisX = rx
+            udpClient.send("XAXIS:RX:" + format3(rx))
         }
 
-        filteredX = 0f
-        filteredY = 0f
-        remainderX = 0f
-        remainderY = 0f
+        if (ry != prevY && (abs(ry - prevY) >= AXIS_EPSILON || ry == 0f)) {
+            lastAxisY = ry
+            udpClient.send("XAXIS:RY:" + format3(ry))
+        }
+    }
+
+    private fun resetMotion() {
+        smoothX = 0f
+        smoothY = 0f
+        remX = 0f
+        remY = 0f
         lastTimestampNs = 0L
-
-        if (finished) {
-            Log.d(
-                TAG,
-                String.format(
-                    Locale.US,
-                    "Калибровка завершена: biasX=%.5f biasY=%.5f",
-                    computedBiasX,
-                    computedBiasY
-                )
-            )
-        }
     }
 
-    private fun applyDeadZone(value: Float, threshold: Float): Float {
-        val dz = threshold.coerceIn(0f, 0.99f)
-        if (dz <= 0f) return value
-
-        val magnitude = abs(value)
-        if (magnitude <= dz) return 0f
-
-        val rescaled = (magnitude - dz) / (1f - dz)
-        return sign(value) * rescaled
-    }
-
-    /**
-     * Режим MOUSE. Накопитель дробных остатков: remainderX/remainderY сохраняют дробную
-     * часть пикселя между кадрами, пакет MOUSE:<intX>:<intY> отправляется только когда
-     * накопилось целое число пикселей (abs >= 1). Это убирает «залипание» прицела при
-     * медленных поворотах телефона и дрожание при высоких частотах опроса.
-     */
-    private fun emitMouse(vx: Float, vy: Float, dtSeconds: Float) {
-        val limit = maxMousePerPacket.coerceAtLeast(1)
-
-        remainderX += vx * mousePixelsPerRadian * dtSeconds
-        remainderY += vy * mousePixelsPerRadian * dtSeconds
-
-        remainderX = remainderX.coerceIn(-MAX_ACCUMULATOR, MAX_ACCUMULATOR)
-        remainderY = remainderY.coerceIn(-MAX_ACCUMULATOR, MAX_ACCUMULATOR)
-
-        var dx = remainderX.toInt()
-        var dy = remainderY.toInt()
-
-        if (dx > limit) dx = limit
-        if (dx < -limit) dx = -limit
-        if (dy > limit) dy = limit
-        if (dy < -limit) dy = -limit
-
-        remainderX -= dx
-        remainderY -= dy
-
-        if (dx != 0 || dy != 0) {
-            sink("MOUSE:$dx:$dy")
-        }
-    }
-
-    private fun emitGamepad(vx: Float, vy: Float) {
-        val epsilon = gamepadEpsilon.coerceAtLeast(0.001f)
-
-        val rx = roundToMilli((vx * gamepadScale).coerceIn(-1f, 1f))
-        if (shouldEmit(rx, lastSentRX, epsilon)) {
-            lastSentRX = rx
-            sink("XAXIS:RX:" + formatAxis(rx))
-        }
-
-        val ry = roundToMilli((vy * gamepadScale).coerceIn(-1f, 1f))
-        if (shouldEmit(ry, lastSentRY, epsilon)) {
-            lastSentRY = ry
-            sink("XAXIS:RY:" + formatAxis(ry))
-        }
-    }
-
-    private fun shouldEmit(value: Float, last: Float, epsilon: Float): Boolean {
-        if (last.isNaN()) return true
-        if (value == 0f && last != 0f) return true
-        if (last == 0f && value != 0f) return true
-        return abs(value - last) >= epsilon
-    }
-
-    private fun roundToMilli(value: Float): Float {
+    private fun roundTo3(value: Float): Float {
         return (value * 1000f).roundToInt() / 1000f
     }
 
-    private fun formatAxis(value: Float): String {
+    private fun format3(value: Float): String {
         return String.format(Locale.US, "%.3f", value)
-    }
-
-    private fun resetFilterState() {
-        filteredX = 0f
-        filteredY = 0f
-        remainderX = 0f
-        remainderY = 0f
-        lastTimestampNs = 0L
-        lastSentRX = Float.NaN
-        lastSentRY = Float.NaN
-        lastOutputX = 0f
-        lastOutputY = 0f
     }
 }
