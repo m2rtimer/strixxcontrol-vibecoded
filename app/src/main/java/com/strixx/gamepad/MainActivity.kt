@@ -228,6 +228,9 @@ class MainActivity : AppCompatActivity() {
                 finish()
             }
         })
+
+     // «Vibe-coded» дисклеймер (показывается поверх оверлея подключения)
+        Disclaimer.showIfNeeded(this)
     }
 
     override fun onResume() {
