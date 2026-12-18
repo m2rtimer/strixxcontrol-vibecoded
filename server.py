@@ -828,7 +828,7 @@ class PcServer:
         )
         worker.start()
 
-    def _macro_worker(self, macro):
+        def _macro_worker(self, macro):
         parts = macro.split(";")
         for part in parts:
             token = part.strip()
@@ -846,11 +846,41 @@ class PcServer:
                 continue
 
             try:
-                with self._lock:
-                    self.process_line(token)
+                self._macro_step(token)
             except Exception as exc:
                 print("  [!] Ошибка макроса '%s': %s" % (token, exc))
 
+    def _macro_step(self, token):
+        fields = token.split(":")
+        tag = fields[0].strip().upper()
+
+        # KEY:SPACE (без состояния) -> короткий тап
+        if tag == "KEY" and len(fields) == 2:
+            name = fields[1].strip().upper()
+            with self._lock:
+                self.keyboard.key(name, True)
+                self.overlay.set_pressed("KEY:" + name, True)
+            time.sleep(0.03)
+            with self._lock:
+                self.keyboard.key(name, False)
+                self.overlay.set_pressed("KEY:" + name, False)
+            return
+
+        # XBTN:A (без состояния) -> короткий тап
+        if tag == "XBTN" and len(fields) == 2:
+            name = fields[1].strip().upper()
+            if self.gamepad is not None:
+                with self._lock:
+                    self.gamepad.button(name, True)
+                    self.overlay.set_pressed("XBTN:" + name, True)
+                time.sleep(0.03)
+                with self._lock:
+                    self.gamepad.button(name, False)
+                    self.overlay.set_pressed("XBTN:" + name, False)
+            return
+
+        with self._lock:
+            self.process_line(token)
     # ---------------------------------------------------------- очистка --
 
     def shutdown(self):
