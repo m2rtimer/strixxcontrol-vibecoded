@@ -1,5 +1,4 @@
 package com.strixx.gamepad
-
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
@@ -40,6 +39,7 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import androidx.core.view.doOnLayout
 
 /**
  * Главная (и единственная) Activity приложения.
@@ -239,9 +239,12 @@ class MainActivity : AppCompatActivity() {
         refreshGyro()
     }
 
-    override fun onPause() {
+       override fun onPause() {
         if (::gyroController.isInitialized) {
             gyroController.stop()
+        }
+        if (::canvasView.isInitialized) {
+            canvasView.releaseAllPointers()
         }
         super.onPause()
     }
@@ -881,7 +884,7 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------- плавающие Edit и 👁 --
 
-    private fun buildEditButton() {
+      private fun buildEditButton() {
         val btn = Button(this)
         btn.text = "Edit"
         styleButton(btn, false)
@@ -890,19 +893,20 @@ class MainActivity : AppCompatActivity() {
         btn.setOnClickListener { toggleEditMode() }
 
         val lp = FrameLayout.LayoutParams(WRAP, WRAP)
-        lp.gravity = Gravity.TOP or Gravity.START
+        lp.gravity = Gravity.TOP or Gravity.END
+        lp.setMargins(0, dp(12f), dp(12f), 0)
         root.addView(btn, lp)
         editButton = btn
 
-        root.post {
-            val maxX = (root.width - btn.width).coerceAtLeast(0)
-            val maxY = (root.height - btn.height).coerceAtLeast(0)
+        btn.doOnLayout { v ->
+            val maxX = (root.width - v.width).coerceAtLeast(0)
+            val maxY = (root.height - v.height).coerceAtLeast(0)
             val sx = prefs.getInt(KEY_EDIT_X, -1)
             val sy = prefs.getInt(KEY_EDIT_Y, -1)
-            val x = if (sx >= 0) sx.coerceIn(0, maxX) else maxX
-            val y = if (sy >= 0) sy.coerceIn(0, maxY) else dp(16f)
-            btn.x = x.toFloat()
-            btn.y = y.toFloat()
+            if (sx in 0..maxX && sy in 0..maxY) {
+                v.x = sx.toFloat()
+                v.y = sy.toFloat()
+            }
         }
 
         btn.setOnTouchListener(object : View.OnTouchListener {
@@ -927,9 +931,7 @@ class MainActivity : AppCompatActivity() {
                     MotionEvent.ACTION_MOVE -> {
                         val dx = event.rawX - downRawX
                         val dy = event.rawY - downRawY
-                        if (!moved && hypot(dx, dy) > 10f) {
-                            moved = true
-                        }
+                        if (!moved && hypot(dx, dy) > 10f) moved = true
                         if (moved) {
                             val maxX = (root.width - v.width).coerceAtLeast(0).toFloat()
                             val maxY = (root.height - v.height).coerceAtLeast(0).toFloat()
@@ -951,16 +953,14 @@ class MainActivity : AppCompatActivity() {
                         return true
                     }
 
-                    MotionEvent.ACTION_CANCEL -> {
-                        return true
-                    }
-
+                    MotionEvent.ACTION_CANCEL -> return true
                     else -> return false
                 }
             }
         })
     }
 
+      
     private fun buildEyeButton() {
         val btn = Button(this)
         btn.text = "👁"
