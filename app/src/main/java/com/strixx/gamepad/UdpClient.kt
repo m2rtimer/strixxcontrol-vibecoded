@@ -1,68 +1,45 @@
 package com.strixx.gamepad
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
-import java.io.OutputStream
+import java.io.OutputStreamWriter
+import java.io.PrintWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.nio.charset.StandardCharsets
+import java.net.SocketTimeoutException
 import java.util.ArrayDeque
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Неблокирующий отправитель пакетов протокола.
+ * Отправка пакетов протокола на ПК.
  *
- * Автоматически выбирает транспорт по адресу назначения:
- *  - 127.0.0.1 / localhost / 127.x.x.x  ->  TCP (USB через "adb reverse tcp:5555 tcp:5555"),
- *    Socket#setTcpNoDelay(true), кадры разделяются '\n';
- *  - любой другой IP (192.168.x.x и т.п.) -> UDP (Wi-Fi).
+ * Транспорт выбирается автоматически по адресу:
+ *  - 127.0.0.1 / localhost — TCP (USB через "adb reverse tcp:5555 tcp:5555"),
+ *    с отключённым алгоритмом Нейгла (tcpNoDelay = true), кадры разделяются '\n';
+ *  - любой другой IP (192.168.x.x) — UDP.
  *
- * Все операции ввода-вывода выполняются в одном фоновом потоке (ExecutorService),
- * поэтому вызовы [send] безопасны с UI-потока: NetworkOnMainThreadException невозможен.
- *
- * Особенности:
- *  - очередь пакетов ограничена [MAX_QUEUE]; при переполнении выбрасывается самый старый
- *    пакет, а не самый свежий (для управления в реальном времени важнее актуальность);
- *  - задачи-дренажеры объединяются (coalescing), при 100+ пакетах/с накладные расходы малы;
- *  - UDP-сокет и TCP-соединение создаются лениво в фоновом потоке и пересоздаются
- *    автоматически после ошибки;
- *  - адрес назначения кэшируется (DNS не дёргается на каждый пакет) и может быть
- *    изменён на лету из UI через [setTarget].
+ * Все сетевые операции выполняются в одном фоновом потоке (ExecutorService),
+ * поэтому send() безопасен с UI-потока.
  */
 class UdpClient(
     host: String = DEFAULT_HOST,
     port: Int = DEFAULT_PORT
 ) {
 
-    /** Транспорт доставки команд. */
-    enum class Transport {
-        UDP,
-        TCP
-    }
-
     companion object {
         const val DEFAULT_HOST: String = "127.0.0.1"
         const val DEFAULT_PORT: Int = 5555
-        const val MAX_QUEUE: Int = 256
+        const val MAX_QUEUE: Int = 512
 
-        private const val SEND_BUFFER_SIZE: Int = 1 shl 16
-        private const val TCP_CONNECT_TIMEOUT_MS: Int = 400
-        private const val TAG: String = "UdpClient"
-
-        /** true, если адрес указывает на локальный хост (USB через adb reverse). */
-        fun isLocalHost(host: String): Boolean {
-            val h = host.trim().lowercase()
-            if (h.isEmpty()) return false
-            if (h == "localhost") return true
-            if (h == "::1" || h == "[::1]") return true
-            return h.startsWith("127.")
-        }
+        private const val TAG = "UdpClient"
+        private const val TCP_CONNECT_TIMEOUT_MS = 500
+        private const val DISCOVER_TIMEOUT_MS = 1500
     }
 
     private val lock = Any()
@@ -76,6 +53,8 @@ class UdpClient(
         }
     }
 
+    private val mainHandler: Handler = Handler(Looper.getMainLooper())
+
     @Volatile
     private var targetHost: String = host.trim()
 
@@ -83,27 +62,16 @@ class UdpClient(
     private var targetPort: Int = port
 
     @Volatile
-    private var targetTransport: Transport =
-        if (isLocalHost(host)) Transport.TCP else Transport.UDP
-
-    @Volatile
     private var closed: Boolean = false
 
     // --- доступ только из потока executor-а ---
 
-    private var udpSocket: DatagramSocket? = null
-    private var cachedAddress: InetAddress? = null
-    private var cachedAddressHost: String? = null
-
     private var tcpSocket: Socket? = null
-    private var tcpOutput: OutputStream? = null
-    private var tcpConnectedHost: String? = null
-    private var tcpConnectedPort: Int = -1
+    private var tcpWriter: PrintWriter? = null
+    private var tcpHost: String? = null
+    private var tcpPort: Int = -1
 
-    val packetsSent: AtomicLong = AtomicLong(0L)
-    val packetsDropped: AtomicLong = AtomicLong(0L)
-    val bytesSent: AtomicLong = AtomicLong(0L)
-    val sendErrors: AtomicLong = AtomicLong(0L)
+    private var udpSocket: DatagramSocket? = null
 
     val host: String
         get() = targetHost
@@ -111,27 +79,27 @@ class UdpClient(
     val port: Int
         get() = targetPort
 
-    val transport: Transport
-        get() = targetTransport
-
     val isClosed: Boolean
         get() = closed
 
-    /**
-     * Меняет адрес назначения на лету. Уже стоящие в очереди пакеты отбрасываются,
-     * активное соединение закрывается, транспорт (UDP/TCP) пересчитывается по адресу.
-     */
+    // ------------------------------------------------------- публичные методы --
+
+    /** Устанавливает адрес назначения (совместимо с setTarget). */
+    fun connect(ip: String, port: Int = DEFAULT_PORT) {
+        setTarget(ip, port)
+    }
+
+    /** Меняет адрес назначения; сокеты пересоздаются в фоновом потоке. */
     fun setTarget(host: String, port: Int = targetPort) {
-        val cleanHost = host.trim()
-        if (cleanHost.isEmpty()) {
-            Log.w(TAG, "setTarget: пустой адрес, отклонено")
+        val clean = host.trim()
+        if (clean.isEmpty()) {
+            Log.w(TAG, "setTarget: пустой адрес")
             return
         }
         val validPort = if (port in 1..65535) port else DEFAULT_PORT
 
-        targetHost = cleanHost
+        targetHost = clean
         targetPort = validPort
-        targetTransport = if (isLocalHost(cleanHost)) Transport.TCP else Transport.UDP
 
         synchronized(lock) {
             queue.clear()
@@ -139,110 +107,138 @@ class UdpClient(
         }
 
         try {
-            executor.execute { closeTransportInternal() }
+            executor.execute { closeTransportsInternal() }
         } catch (e: RejectedExecutionException) {
-            closeTransportInternal()
+            closeTransportsInternal()
         }
 
-        Log.d(
-            TAG,
-            "setTarget: " + cleanHost + ":" + validPort + " via " + targetTransport.name
-        )
+        Log.d(TAG, "setTarget: $clean:$validPort")
     }
 
-    /** Ставит пакет в очередь на отправку. Не блокирует вызывающий поток. */
+    /** Ставит пакет в очередь отправки. Не блокирует вызывающий поток. */
     fun send(message: String) {
         if (closed || message.isEmpty()) return
 
-        var dropped = false
         synchronized(lock) {
             if (queue.size >= MAX_QUEUE) {
                 queue.pollFirst()
-                dropped = true
             }
             queue.addLast(message)
         }
-        if (dropped) {
-            packetsDropped.incrementAndGet()
-        }
         scheduleDrain()
     }
 
-    /** Пачкой ставит несколько строк в очередь (в рамках одного сообщения). */
-    fun sendAll(messages: List<String>) {
-        if (closed || messages.isEmpty()) return
-        var dropped = false
-        synchronized(lock) {
-            for (message in messages) {
-                if (message.isEmpty()) continue
-                if (queue.size >= MAX_QUEUE) {
-                    queue.pollFirst()
-                    dropped = true
-                }
-                queue.addLast(message)
-            }
-        }
-        if (dropped) {
-            packetsDropped.incrementAndGet()
-        }
-        scheduleDrain()
-    }
-
-    fun pendingCount(): Int = synchronized(lock) { queue.size }
-
-    fun clearQueue() {
-        synchronized(lock) {
-            queue.clear()
-            drainScheduled = false
-        }
-    }
-
-    /**
-     * Ожидает, пока очередь будет отправлена.
-     * Возвращает true, если все пакеты успели уйти за [timeoutMs].
-     */
-    fun flush(timeoutMs: Long = 300L): Boolean {
-        if (closed) return false
-        return try {
-            val future = executor.submit { }
-            future.get(timeoutMs, TimeUnit.MILLISECONDS)
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "flush: ${e.javaClass.simpleName}: ${e.message}")
-            false
-        }
-    }
-
-    /**
-     * Останавливает отправитель. Вызывать из onDestroy/onStop.
-     * Поток — daemon, поэтому даже при отмене он не удержит процесс.
-     */
+    /** Останавливает отправитель (вызывать в onDestroy). */
     fun close() {
         if (closed) return
         closed = true
+
         synchronized(lock) {
             queue.clear()
             drainScheduled = false
         }
+
         try {
-            executor.execute { closeTransportInternal() }
+            executor.execute { closeTransportsInternal() }
         } catch (e: RejectedExecutionException) {
-            closeTransportInternal()
+            closeTransportsInternal()
         }
         executor.shutdown()
     }
 
-    // ------------------------------------------------------------- internal --
+    // -------------------------------------------------------------- discovery --
+
+    /**
+     * Ищет ПК в локальной сети: шлёт UDP Broadcast "DISCOVER_STRIXX" на
+     * 255.255.255.255:5555, ждёт ответ "STRIXX_SERVER:<Имя>" и возвращает IP.
+     * Блокирующий вызов — вызывать не из UI-потока.
+     */
+    fun discoverServer(timeoutMs: Long): String? {
+        val found = blockingDiscover(timeoutMs)
+        return found?.first
+    }
+
+    /**
+     * Асинхронный поиск ПК: результат приходит в главный поток.
+     * onFound вызывается ТОЛЬКО при успехе.
+     */
+    fun discoverServer(onFound: (ip: String, name: String) -> Unit) {
+        val worker = Thread {
+            val found = blockingDiscover(DISCOVER_TIMEOUT_MS.toLong())
+            if (found != null) {
+                mainHandler.post {
+                    try {
+                        onFound(found.first, found.second)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "onFound: ${e.message}")
+                    }
+                }
+            }
+        }
+        worker.isDaemon = true
+        worker.name = "UdpClient-Discover"
+        worker.start()
+    }
+
+    private fun blockingDiscover(timeoutMs: Long): Pair<String, String>? {
+        var socket: DatagramSocket? = null
+        try {
+            socket = DatagramSocket()
+            socket.broadcast = true
+            socket.soTimeout = 200
+
+            val payload = "DISCOVER_STRIXX".toByteArray(Charsets.UTF_8)
+            val broadcast = InetAddress.getByName("255.255.255.255")
+            val request = DatagramPacket(payload, payload.size, broadcast, DEFAULT_PORT)
+            socket.send(request)
+
+            val buffer = ByteArray(1024)
+            val deadline = System.currentTimeMillis() + timeoutMs
+
+            while (System.currentTimeMillis() < deadline) {
+                val response = DatagramPacket(buffer, buffer.size)
+                try {
+                    socket.receive(response)
+                } catch (e: SocketTimeoutException) {
+                    continue
+                }
+
+                val len = response.length
+                if (len <= 0) continue
+
+                val text = String(response.data, 0, len, Charsets.UTF_8).trim()
+                if (text.startsWith("STRIXX_SERVER:")) {
+                    val name = text.substring("STRIXX_SERVER:".length).trim()
+                    val ip = response.address?.hostAddress
+                    if (!ip.isNullOrBlank()) {
+                        return Pair(ip, if (name.isEmpty()) ip else name)
+                    }
+                }
+            }
+            return null
+        } catch (e: Exception) {
+            Log.w(TAG, "discover: ${e.message}")
+            return null
+        } finally {
+            try {
+                socket?.close()
+            } catch (e: Exception) {
+                // Игнорируем.
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- internal --
 
     private fun scheduleDrain() {
-        var needSchedule = false
+        var need = false
         synchronized(lock) {
             if (!drainScheduled) {
                 drainScheduled = true
-                needSchedule = true
+                need = true
             }
         }
-        if (!needSchedule) return
+        if (!need) return
 
         try {
             executor.execute { drain() }
@@ -271,55 +267,73 @@ class UdpClient(
 
         val hostSnapshot = targetHost
         val portSnapshot = targetPort
-        val transportSnapshot = targetTransport
 
         try {
-            when (transportSnapshot) {
-                Transport.TCP -> transmitTcp(message, hostSnapshot, portSnapshot)
-                Transport.UDP -> transmitUdp(message, hostSnapshot, portSnapshot)
+            if (isLocalHost(hostSnapshot)) {
+                transmitTcp(message, hostSnapshot, portSnapshot)
+            } else {
+                transmitUdp(message, hostSnapshot, portSnapshot)
             }
         } catch (e: Exception) {
-            sendErrors.incrementAndGet()
-            Log.w(
-                TAG,
-                "Ошибка отправки " + transportSnapshot.name + " в " +
-                    hostSnapshot + ":" + portSnapshot + " — " + e.message
-            )
-            closeTransportInternal()
+            Log.w(TAG, "Ошибка отправки $hostSnapshot:$portSnapshot — ${e.message}")
+            closeTransportsInternal()
         }
     }
 
-    private fun transmitUdp(message: String, hostSnapshot: String, portSnapshot: Int) {
-        val address = resolveUdp(hostSnapshot)
-        val payload = message.toByteArray(StandardCharsets.UTF_8)
-        val packet = DatagramPacket(payload, payload.size, address, portSnapshot)
-
-        val sock = ensureUdpSocket()
-        sock.send(packet)
-
-        packetsSent.incrementAndGet()
-        bytesSent.addAndGet(payload.size.toLong())
+    private fun isLocalHost(host: String): Boolean {
+        val h = host.trim().lowercase()
+        return h == "127.0.0.1" || h == "localhost" || h == "::1" || h.startsWith("127.")
     }
 
     private fun transmitTcp(message: String, hostSnapshot: String, portSnapshot: Int) {
-        val out = ensureTcpOutput(hostSnapshot, portSnapshot)
-        val payload = (message + "\n").toByteArray(StandardCharsets.UTF_8)
-        out.write(payload)
-        out.flush()
+        val writer = ensureTcpWriter(hostSnapshot, portSnapshot)
+        writer.print(message)
+        writer.print("\n")
+        writer.flush()
 
-        packetsSent.incrementAndGet()
-        bytesSent.addAndGet(payload.size.toLong())
+        if (writer.checkError()) {
+            throw IllegalStateException("PrintWriter checkError")
+        }
     }
 
-    private fun resolveUdp(host: String): InetAddress {
-        val cached = cachedAddress
-        if (cached != null && cachedAddressHost == host) {
-            return cached
+    private fun ensureTcpWriter(hostSnapshot: String, portSnapshot: Int): PrintWriter {
+        val existing = tcpWriter
+        val existingSocket = tcpSocket
+
+        if (existing != null && existingSocket != null &&
+            existingSocket.isConnected && !existingSocket.isClosed &&
+            tcpHost == hostSnapshot && tcpPort == portSnapshot
+        ) {
+            return existing
         }
-        val resolved = InetAddress.getByName(host)
-        cachedAddress = resolved
-        cachedAddressHost = host
-        return resolved
+
+        closeTcpInternal()
+
+        val socket = Socket()
+        socket.tcpNoDelay = true
+        socket.connect(InetSocketAddress(hostSnapshot, portSnapshot), TCP_CONNECT_TIMEOUT_MS)
+        socket.tcpNoDelay = true
+
+        val writer = PrintWriter(
+            OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8),
+            false
+        )
+
+        tcpSocket = socket
+        tcpWriter = writer
+        tcpHost = hostSnapshot
+        tcpPort = portSnapshot
+
+        Log.d(TAG, "TCP connected: $hostSnapshot:$portSnapshot")
+        return writer
+    }
+
+    private fun transmitUdp(message: String, hostSnapshot: String, portSnapshot: Int) {
+        val socket = ensureUdpSocket()
+        val data = message.toByteArray(Charsets.UTF_8)
+        val address = InetAddress.getByName(hostSnapshot)
+        val packet = DatagramPacket(data, data.size, address, portSnapshot)
+        socket.send(packet)
     }
 
     private fun ensureUdpSocket(): DatagramSocket {
@@ -328,98 +342,50 @@ class UdpClient(
             return existing
         }
         val created = DatagramSocket()
-        try {
-            created.sendBufferSize = SEND_BUFFER_SIZE
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось выставить SO_SNDBUF: ${e.message}")
-        }
-        try {
-            created.broadcast = false
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось выставить broadcast: ${e.message}")
-        }
+        created.broadcast = false
         udpSocket = created
         return created
     }
 
-    private fun ensureTcpOutput(host: String, port: Int): OutputStream {
-        val existing = tcpSocket
-        if (existing != null && existing.isConnected && !existing.isClosed &&
-            tcpConnectedHost == host && tcpConnectedPort == port
-        ) {
-            val out = tcpOutput
-            if (out != null) return out
-        }
-
-        closeTcpInternal()
-
-        val sock = Socket()
-        sock.tcpNoDelay = true
-        sock.keepAlive = true
-        sock.connect(InetSocketAddress(host, port), TCP_CONNECT_TIMEOUT_MS)
-        sock.tcpNoDelay = true
-
-        try {
-            sock.sendBufferSize = SEND_BUFFER_SIZE
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось выставить TCP SO_SNDBUF: ${e.message}")
-        }
-
-        val out = sock.getOutputStream()
-        tcpSocket = sock
-        tcpOutput = out
-        tcpConnectedHost = host
-        tcpConnectedPort = port
-
-        Log.d(TAG, "TCP connected: $host:$port (tcpNoDelay=true)")
-        return out
-    }
-
     private fun closeTcpInternal() {
-        val currentOut = tcpOutput
-        tcpOutput = null
-        if (currentOut != null) {
+        val writer = tcpWriter
+        tcpWriter = null
+        if (writer != null) {
             try {
-                currentOut.flush()
-            } catch (e: Exception) {
-                // Игнорируем: соединение уже может быть разорвано.
-            }
-            try {
-                currentOut.close()
+                writer.flush()
+                writer.close()
             } catch (e: Exception) {
                 // Игнорируем.
             }
         }
 
-        val currentSocket = tcpSocket
+        val socket = tcpSocket
         tcpSocket = null
-        if (currentSocket != null) {
+        if (socket != null) {
             try {
-                currentSocket.close()
+                socket.close()
             } catch (e: Exception) {
                 Log.w(TAG, "Ошибка закрытия TCP: ${e.message}")
             }
         }
 
-        tcpConnectedHost = null
-        tcpConnectedPort = -1
+        tcpHost = null
+        tcpPort = -1
     }
 
     private fun closeUdpInternal() {
-        val current = udpSocket
+        val socket = udpSocket
         udpSocket = null
-        cachedAddress = null
-        cachedAddressHost = null
-        if (current != null) {
+        if (socket != null) {
             try {
-                current.close()
+                socket.close()
             } catch (e: Exception) {
                 Log.w(TAG, "Ошибка закрытия UDP: ${e.message}")
             }
         }
     }
 
-    private fun closeTransportInternal() {
+    private fun closeTransportsInternal() {
         closeTcpInternal()
         closeUdpInternal()
     }
